@@ -9,6 +9,11 @@ The updater SHALL count every YNAB HTTP attempt across sync, dry run, learning, 
 - **WHEN** Amazon, Walmart and Sheetz request the same plan currency, account or category data during one run
 - **THEN** the updater fetches each needed metadata resource once unless fresh validation is required
 
+#### Scenario: A Sheetz competitor falls outside the write lookback
+
+- **WHEN** an older outflow outside the normal target window competes for a Sheetz receipt within the wider matching window
+- **THEN** any shared snapshot retains the competitor for ambiguity detection without making it a write target or discarding required freshness after earlier retailer processing
+
 ### Requirement: Bounded guarded batch writes
 
 The updater SHALL use bounded collection PATCH requests for compatible writes with verified semantics when they reduce total calls. It SHALL freshly validate each transaction, persist guarded intents before dispatch, and confirm outcomes per transaction. It SHALL preserve approval, user-owned data, exact split amounts and explicit category clearing where authorized by the retailer policy.
