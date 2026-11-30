@@ -229,10 +229,10 @@ class BudgetAssistant_UT extends Specification {
                 writes[id] << changes.memo
                 transactions.find { it.id == id }.memo = changes.memo
             }
-            updateTransactionMemos(_) >> { args ->
+            patchTransactions(_) >> { args ->
                 List<Map> updates = args[0]
-                updates.each { update -> writes[update.id] << update.memo }
-                updates*.id as Set
+                updates.each { update -> writes[update.baseline.id] << update.changes.memo }
+                updates.collectEntries { [(it.baseline.id):it.intent] }
             }
         }
 

@@ -23,10 +23,12 @@ class YNABService {
     private final Configuration config
     private final ObjectMapper objectMapper
     private final CloseableHttpClient httpClient
-    private final CloseableHttpClient guardedHttpClient
+    static final int WRITE_CHUNK_SIZE = 10
     private boolean workflowCacheEnabled = false
     private boolean rateLimited = false
+    private Integer remaining
     private Map<String, Integer> requestCounts = [:].withDefault { 0 }
+    private String currencyCache
     private List<Map> categoryCache
     private Set<String> accountCache
     private Map<String, Map> learningCache
@@ -34,29 +36,30 @@ class YNABService {
     YNABService(Configuration config) {
         this.config = config
         this.objectMapper = new ObjectMapper()
+        // A lost write response has an unknown outcome; only journal/read-back may retry it.
         this.httpClient = HttpClients.custom().disableAutomaticRetries().disableRedirectHandling().build()
-        // A lost PUT response has an unknown outcome; only journal/read-back may retry it.
-        this.guardedHttpClient = HttpClients.custom().disableAutomaticRetries().disableRedirectHandling().build()
     }
 
     void beginWorkflow() {
         workflowCacheEnabled = true
+        currencyCache = null
         categoryCache = null
         accountCache = null
         learningCache = null
     }
 
     private void countRequest(String name) {
-        if (rateLimited) throw new IllegalStateException('YNAB rate limit reached; defer remaining requests until the rolling window permits them')
+        requireRequestBudget(1)
         requestCounts[name]++
+        if (remaining != null) remaining--
     }
 
-    private void checkStatus(int status) {
-        if (status == 429) {
+    void requireRequestBudget(int attempts) {
+        if (rateLimited || (remaining != null && remaining < attempts)) {
+            if (!rateLimited) logger.warn('YNAB quota is insufficient for safe verification; deferring unfinished work until a later run')
             rateLimited = true
-            logger.error('YNAB rate limit reached (429); stopping YNAB requests for this run. Try again after the rolling one-hour window permits requests.')
+            checkRateLimit()
         }
-        if (status != 200) throw new IllegalStateException("YNAB request failed with HTTP ${status}")
     }
 
     void logRequestCounts() {
@@ -77,23 +80,9 @@ class YNABService {
             def lookBackDate = LocalDate.now().minusDays(lookBackDays)
             String sinceDate = lookBackDate.format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
             logger.info("Looking back ${lookBackDays} days for YNAB transactions (since ${sinceDate})")
-            String url = "${config.ynabBaseUrl}/budgets/${config.ynabBudgetId}/transactions?since_date=${sinceDate}"
-            
-            HttpGet request = new HttpGet(url)
-            request.setHeader("Authorization", "Bearer ${config.ynabApiKey}")
-            request.setHeader("Content-Type", "application/json")
-            
-            logger.debug("Fetching transactions from YNAB: ${url}")
-            
-            countRequest('GET transactions')
-            def response = httpClient.execute(request)
-            checkStatus(response.getCode())
-            def entity = response.getEntity()
-            def responseBody = EntityUtils.toString(entity)
-            
-            logger.trace("YNAB Response Body: ${responseBody}")
-            def jsonResponse = objectMapper.readTree(responseBody)
-            def transactionsData = jsonResponse.get("data").get("transactions")
+            def data = guardedRequest('GET', "/transactions?since_date=${sinceDate}", null, 'budgets').data?.transactions
+            if (!(data instanceof List)) throw new IllegalStateException('Invalid YNAB transaction collection')
+            def transactionsData = objectMapper.valueToTree(data)
             
             List<YNABTransaction> transactions = []
             transactionsData.each { transactionJson ->
@@ -124,8 +113,7 @@ class YNABService {
             return transactions
             
         } catch (Exception e) {
-            logger.error("Error fetching YNAB transactions", e)
-            throw new IllegalStateException('Unable to fetch YNAB transactions', e)
+            throw new IllegalStateException("Unable to fetch YNAB transactions (${e.class.simpleName})")
         }
     }
     
@@ -134,34 +122,11 @@ class YNABService {
      */
     boolean updateTransactionMemo(String transactionId, String newMemo) {
         try {
-            String url = "${config.ynabBaseUrl}/budgets/${config.ynabBudgetId}/transactions/${transactionId}"
-            
-            HttpPatch request = new HttpPatch(url)
-            request.setHeader("Authorization", "Bearer ${config.ynabApiKey}")
-            request.setHeader("Content-Type", "application/json")
-            
-            def updateData = [
-                transaction: [
-                    memo: newMemo
-                ]
-            ]
-            
-            String requestBody = objectMapper.writeValueAsString(updateData)
-            request.setEntity(new StringEntity(requestBody))
-            
-            logger.debug("Updating transaction ${transactionId} with memo: ${newMemo}")
-            
-            countRequest('PATCH transaction')
-            def response = httpClient.execute(request)
-            checkStatus(response.getCode())
-            def entity = response.getEntity()
-            def responseBody = EntityUtils.toString(entity)
-            
-            logger.info("Successfully updated transaction ${transactionId}")
+            learningCache = null
+            guardedRequest('PATCH', "/transactions/${pathId(transactionId)}", [transaction:[memo:newMemo]], 'budgets')
             return true
-            
         } catch (Exception e) {
-            logger.error("Error updating YNAB transaction ${transactionId}", e)
+            logger.warn('Legacy memo request failed ({})', e.class.simpleName)
             return false
         }
     }
@@ -190,12 +155,21 @@ class YNABService {
     }
 
     String getWalmartPlanCurrency() {
-        getPlanCurrency()
+        fetchPlanCurrency()
     }
 
     String getPlanCurrency() {
+        if (workflowCacheEnabled && currencyCache != null) return currencyCache
+        fetchPlanCurrency()
+    }
+
+    private String fetchPlanCurrency() {
+        currencyCache = null
         try {
-            guardedRequest('GET', '/settings').data?.settings?.currency_format?.iso_code as String
+            def iso = guardedRequest('GET', '/settings').data?.settings?.currency_format?.iso_code
+            if (!(iso instanceof String) || !(iso ==~ /[A-Z]{3}/)) return null
+            if (workflowCacheEnabled) currencyCache = iso
+            iso
         } catch (Exception ignored) {
             logger.warn('YNAB plan currency unavailable; financial matching and updates are disabled')
             null
@@ -235,34 +209,98 @@ class YNABService {
     }
 
     void putTransaction(String id, Map changes) {
+        requireRequestBudget(2) // PUT plus its individual read-back, including after a lost response.
         learningCache = null // A failed or lost response may still have changed the server.
         guardedRequest('PUT', "/transactions/${pathId(id)}", [transaction: changes])
     }
 
-    Set<String> updateTransactionMemos(List<Map> updates) {
-        if (!updates) return [] as Set
+    /** One already guarded, journaled chunk. No response, including IDs alone, authorizes replay. */
+    Map<String, Map> patchTransactions(List<Map> operations) {
+        if (!operations || operations.size() > WRITE_CHUNK_SIZE || operations*.baseline*.id.toSet().size() != operations.size() ||
+            !operations.every { batchable(it.changes as Map, it.baseline as Map) }) throw new IllegalArgumentException('Invalid YNAB write chunk')
+        requireRequestBudget(1 + operations.size())
         learningCache = null
-        Map response = guardedRequest('PATCH', '/transactions', [transactions: updates])
-        def ids = response.data?.transaction_ids
-        if (!(ids instanceof List)) throw new IllegalStateException('Invalid YNAB batch response')
-        ids as Set<String>
+        Map data
+        try {
+            data = guardedRequest('PATCH', '/transactions', [transactions: operations.collect {
+                [id:pathId(it.baseline.id as String)] + it.changes.findAll { field, value ->
+                    (field == 'category_id' && value == null) || value != it.baseline[field]
+                }
+            }]).data as Map
+        } catch (Exception failure) {
+            checkRateLimit()
+            logger.warn('YNAB batch response uncertain; reconciling individual transactions ({})', failure.class.simpleName)
+        }
+        Map<String, Map> confirmed = [:]
+        operations.each { op ->
+            String id = op.baseline.id
+            List details = data?.transactions instanceof List ? data.transactions.findAll { it instanceof Map && it.id == id } : []
+            Map after = details.size() == 1 && data.transaction_ids instanceof List && data.transaction_ids.count(id) == 1 ? details[0] : null
+            if (!confirmsBatchWrite(after, op)) {
+                try { after = getTransaction(id) }
+                catch (Exception failure) {
+                    // Keep earlier confirmations even if a later fallback read hits the quota.
+                    logger.warn('YNAB batch confirmation incomplete ({})', failure.class.simpleName)
+                    after = null
+                }
+            }
+            if (confirmsBatchWrite(after, op)) confirmed[id] = after
+        }
+        confirmed
     }
 
-    private Map guardedRequest(String method, String suffix, Map body = null) {
-        // Canonical current API uses /plans. Kept separate from Amazon's legacy API.
-        String url = "${config.ynabBaseUrl}/plans/${pathId(config.ynabBudgetId)}${suffix}"
+    static boolean confirmsBatchWrite(Map after, Map op) {
+        if (!after?.keySet()?.containsAll(op.intent.keySet()) || !GuardedTransactions.same(after, op.intent as Map)) return false
+        if (!op.changes.containsKey('subtransactions')) return true
+        def rows = after.subtransactions
+        rows.every { it.id && it.transaction_id == after.id && it.deleted == false } && rows*.id.toSet().size() == rows.size()
+    }
+
+    static boolean batchable(Map changes, Map baseline) {
+        if (!changes || !changes.keySet().every { it in ['memo', 'category_id', 'approved', 'subtransactions'] }) return false
+        if (changes.containsKey('category_id') && baseline.subtransactions) return false
+        if (!changes.containsKey('subtransactions')) return true
+        // Only creation on a previously unsplit parent was qualified. Never batch edits to existing splits.
+        def lines = changes.subtransactions
+        !baseline.subtransactions && changes.containsKey('category_id') && changes.category_id == null &&
+            lines instanceof List && lines.size() >= 2 && lines.every { it.category_id } &&
+            lines.sum { it.amount } == baseline.amount
+    }
+
+    private Map guardedRequest(String method, String suffix, Map body = null, String namespace = 'plans') {
+        String url = "${config.ynabBaseUrl}/${namespace}/${pathId(config.ynabBudgetId)}${suffix}"
         def request = method == 'GET' ? new HttpGet(url) : method == 'PATCH' ? new HttpPatch(url) : new HttpPut(url)
         request.setHeader('Authorization', "Bearer ${config.ynabApiKey}")
         request.setHeader('Content-Type', 'application/json')
         if (body != null) request.entity = new StringEntity(objectMapper.writeValueAsString(body), org.apache.hc.core5.http.ContentType.APPLICATION_JSON)
         request.config = org.apache.hc.client5.http.config.RequestConfig.custom()
             .setResponseTimeout(org.apache.hc.core5.util.Timeout.ofSeconds(30)).setRedirectsEnabled(false).build()
-        String endpoint = suffix.startsWith('/transactions/') ? '/transactions/{id}' : suffix
+        String endpoint = suffix.startsWith('/transactions/') ? '/transactions/{id}' :
+            suffix.startsWith('/transactions?') ? '/transactions?since_date' : suffix
         countRequest("${method} ${endpoint}".toString())
-        guardedHttpClient.execute(request).withCloseable { response ->
-            checkStatus(response.code)
-            String text = EntityUtils.toString(response.entity, 'UTF-8', 8388608)
-            objectMapper.readValue(text, Map)
+        httpClient.execute(request).withCloseable { response ->
+            int status = response.code
+            if (status == 429) {
+                rateLimited = true
+                logger.warn('YNAB returned 429; stopping YNAB requests for this run. Unfinished work is deferred.')
+            }
+            def quota = (response.getFirstHeader('X-Rate-Limit')?.value ?: '') =~ /^(\d{1,9})\/(\d{1,9})$/
+            if (quota.matches() && quota.group(2).toInteger() > 0) {
+                remaining = Math.max(0, quota.group(2).toInteger() - quota.group(1).toInteger())
+            }
+            if (status != 200 && !(method == 'PATCH' && suffix == '/transactions' && status == 209)) {
+                throw new IllegalStateException("YNAB request failed with HTTP ${status}")
+            }
+            try {
+                if (method == 'GET' && suffix.startsWith('/transactions?')) {
+                    return response.entity.content.withCloseable { objectMapper.readValue(it, Map) }
+                }
+                String text = EntityUtils.toString(response.entity, 'UTF-8', 8388608)
+                objectMapper.readValue(text, Map)
+            } catch (Exception failure) {
+                // Jackson and transport exceptions may include source data or resource URLs.
+                throw new IllegalStateException("Invalid or unreadable YNAB response (${failure.class.simpleName})")
+            }
         }
     }
 
@@ -274,7 +312,6 @@ class YNABService {
     void close() {
         try {
             httpClient.close()
-            guardedHttpClient.close()
         } catch (Exception e) {
             logger.warn("Error closing HTTP client", e)
         }

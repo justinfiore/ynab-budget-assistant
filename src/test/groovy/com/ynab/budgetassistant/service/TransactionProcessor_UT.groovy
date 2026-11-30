@@ -37,9 +37,11 @@ class TransactionProcessor_UT extends Specification {
         
         // Configure mock to return the temporary file path
         mockConfig.getProcessedTransactionsFile() >> processedTransactionsFile.absolutePath
+        mockConfig.getAmazonJournalFile() >> new File(tempFolder, 'amazon.json').path
+        mockConfig.getYnabBudgetId() >> 'plan'
     }
     
-    def "notices are batched with approval and only saved IDs update local memos"() {
+    def "notices omit approval and only confirmed updates change local memos"() {
         given:
         def processor = new TransactionProcessor(mockConfig)
         def service = Mock(YNABService)
@@ -53,10 +55,10 @@ class TransactionProcessor_UT extends Specification {
         processor.addAmazonLoginNotices(transactions, service, false)
 
         then:
-        1 * service.updateTransactionMemos([
-            [id: 'a', memo: "Original | ${AmazonAuthNotice.MESSAGE}".toString(), approved: true],
-            [id: 'b', memo: AmazonAuthNotice.MESSAGE, approved: false]
-        ]) >> (['a'] as Set)
+        2 * service.getTransaction(_) >> { String id -> AmazonEnrichment.snapshot(transactions.find { it.id == id }) }
+        1 * service.patchTransactions({ it*.baseline*.id == ['a', 'b'] && it*.changes == [
+            [memo: "Original | ${AmazonAuthNotice.MESSAGE}".toString()], [memo: AmazonAuthNotice.MESSAGE]
+        ] }) >> { args -> [a:args[0][0].intent] }
         0 * service.updateTransactionMemo(_, _)
         transactions*.memo == ["Original | ${AmazonAuthNotice.MESSAGE}".toString(), null,
                                'null', AmazonAuthNotice.MESSAGE, 'items: product']
@@ -74,10 +76,23 @@ class TransactionProcessor_UT extends Specification {
         processor.addAmazonLoginNotices(transactions, service, false)
 
         then:
-        1 * service.updateTransactionMemos(_) >> { if (throwsFailure) throw new IOException('unavailable'); return [] as Set }
+        2 * service.getTransaction(_) >> { String id -> AmazonEnrichment.snapshot(transactions.find { it.id == id }) }
+        1 * service.patchTransactions(_) >> { if (throwsFailure) throw new IOException('unavailable'); return [:] }
         0 * service.updateTransactionMemo(_, _)
         transactions*.memo == ['Original', null]
         processor.getUnprocessedTransactions(transactions)*.id == ['a', 'b']
+
+        when: 'a later discovery reflects the user editing the memo and approval'
+        transactions[0].memo = 'Edited by user'
+        transactions[0].approved = 'false'
+        new TransactionProcessor(mockConfig).addAmazonLoginNotices([transactions[0]], service, false)
+
+        then:
+        1 * service.getTransaction('a') >> { AmazonEnrichment.snapshot(transactions[0]) }
+        1 * service.patchTransactions({ it*.changes == [[memo:'Edited by user | ' + AmazonAuthNotice.MESSAGE]] }) >>
+            { args -> [a:args[0][0].intent] }
+        transactions[0].memo == 'Edited by user | ' + AmazonAuthNotice.MESSAGE
+        !transactions[0].isApproved()
 
         where:
         throwsFailure << [false, true]
@@ -94,7 +109,7 @@ class TransactionProcessor_UT extends Specification {
         processor.addAmazonLoginNotices([new YNABTransaction(id: 'b', memo: AmazonAuthNotice.MESSAGE)], service, false)
 
         then:
-        0 * service.updateTransactionMemos(_)
+        0 * service.patchTransactions(_)
         0 * service.updateTransactionMemo(_, _)
         transactions[0].memo == 'Original'
     }
@@ -112,7 +127,7 @@ class TransactionProcessor_UT extends Specification {
         processor.addAmazonLoginNotices(transactions, service, false)
 
         then:
-        0 * service.updateTransactionMemos(_)
+        0 * service.patchTransactions(_)
         processor.getUnprocessedTransactions(transactions)*.id == ['0', '1', '2']
         transactions.every { AmazonAuthNotice.withoutNotice(it.memo) == 'Personal' }
     }
@@ -131,7 +146,9 @@ class TransactionProcessor_UT extends Specification {
         processor.addAmazonLoginNotices(transactions, service, false)
 
         then:
-        1 * service.updateTransactionMemos({ it.size() == 1 && it[0].id == 'fits' && it[0].memo.length() == 500 }) >> (['fits'] as Set)
+        1 * service.getTransaction('fits') >> AmazonEnrichment.snapshot(transactions[0])
+        1 * service.patchTransactions({ it.size() == 1 && it[0].baseline.id == 'fits' && it[0].changes.memo.length() == 500 }) >>
+            { args -> [fits:args[0][0].intent] }
         transactions[0].memo.length() == 500
         transactions[1].memo == 'x' * (limit + 1)
     }

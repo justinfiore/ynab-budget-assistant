@@ -79,36 +79,58 @@ class TransactionProcessor {
     
     /** Add a retryable notice without marking the transaction as processed. */
     void addAmazonLoginNotices(List<YNABTransaction> transactions, YNABService ynabService, boolean dryRun) {
-        List<Map> updates = []
-        List<YNABTransaction> candidates = []
-        getUnprocessedTransactions(transactions).each { transaction ->
-            if (AmazonAuthNotice.containsNotice(transaction.memo)) return
-            String existing = transaction.memo && transaction.memo != 'null' ? transaction.memo : ''
-            String memo = existing ? "${existing} | ${AmazonAuthNotice.MESSAGE}" : AmazonAuthNotice.MESSAGE
-            if (memo.length() > 500) {
-                logger.warn("Cannot append Amazon login notice without truncating transaction ${transaction.id} memo")
-                return
-            }
-            if (!(transaction.getApproved() in ['true', 'false'])) {
-                logger.warn("Cannot add Amazon login notice without a known approval state for transaction ${transaction.id}")
-                return
-            }
-            if (dryRun) {
-                logger.info("Would add Amazon login notice to transaction ${transaction.id}")
-                return
-            }
-            updates << [id: transaction.id, memo: memo, approved: transaction.getApproved() == 'true']
-            candidates << transaction
-        }
-        if (updates.isEmpty()) return
+        def candidates = getUnprocessedTransactions(transactions).unique { it.id }
+        if (!candidates) return
         try {
-            Set<String> savedIds = ynabService.updateTransactionMemos(updates) ?: [] as Set
-            candidates.eachWithIndex { transaction, index ->
-                if (savedIds.contains(transaction.id)) transaction.memo = updates[index].memo
-                else logger.warn("Unable to add Amazon login notice to transaction ${transaction.id}")
+            new ProtectedJournal(config.amazonJournalFile).locked(dryRun) { Map state, Closure save ->
+                Map pending = state.loginNotices = state.loginNotices ?: [:]
+                def eligible = candidates.findAll { tx ->
+                    String key = config.ynabBudgetId + '/' + tx.id
+                    pending[key] || (!AmazonAuthNotice.containsNotice(tx.memo) && tx.getApproved() in ['true', 'false'] &&
+                        !(state.plans[key]?.pending))
+                }
+                eligible.collate(YNABService.WRITE_CHUNK_SIZE).each { group ->
+                    Map<String, Map> chunk = [:]
+                    group.each { tx ->
+                        String key = config.ynabBudgetId + '/' + tx.id
+                        Map old = pending[key]
+                        String existing = tx.memo && tx.memo != 'null' ? tx.memo : ''
+                        String memo = existing ? "${existing} | ${AmazonAuthNotice.MESSAGE}" : AmazonAuthNotice.MESSAGE
+                        if (!old && memo.length() > 500) return
+                        if (dryRun) { logger.info('Would add or reconcile an Amazon login notice'); return }
+                        Map current = ynabService.getTransaction(tx.id)
+                        if (old && GuardedTransactions.same(current, old.intent)) {
+                            pending.remove(key)
+                            save(state)
+                            tx.memo = current.memo
+                            return
+                        }
+                        if (state.plans[key]?.pending || !GuardedTransactions.same(current, AmazonEnrichment.snapshot(tx))) return
+                        if (old && !GuardedTransactions.same(current, old.baseline)) old = null
+                        if (!old && (memo.length() > 500 || AmazonAuthNotice.containsNotice(current.memo as String) ||
+                            !(tx.getApproved() in ['true', 'false']))) return
+                        Map changes = [memo:memo] // Never echo the discovery snapshot's approval flag.
+                        chunk[key] = old ?: [baseline:current, intent:current + changes, changes:changes]
+                    }
+                    if (!chunk) return
+                    ynabService.requireRequestBudget(1 + chunk.size())
+                    pending.putAll(chunk)
+                    save(state)
+                    Map confirmed = ynabService.patchTransactions(chunk.values().toList()) ?: [:]
+                    chunk.each { key, op ->
+                        String id = op.baseline.id
+                        if (confirmed[id]) {
+                            group.find { it.id == id }.memo = confirmed[id].memo
+                            pending.remove(key)
+                        }
+                    }
+                    save(state)
+                    ynabService.checkRateLimit()
+                    if (confirmed.size() != chunk.size()) throw new IllegalStateException('Unconfirmed Amazon login notices')
+                }
             }
         } catch (Exception e) {
-            logger.warn('Unable to add Amazon login notices', e)
+            logger.warn('Amazon login notices unfinished ({}); pending intents retained', e.class.simpleName)
         }
     }
 

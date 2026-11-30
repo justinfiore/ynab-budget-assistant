@@ -28,6 +28,8 @@ class WalmartService_IT extends Specification {
     boolean pendingReadback
     boolean rejectSmall
     boolean stopBeforeSmallIntent
+    boolean lowQuotaOnFinalRead
+    int largeReads
     int learningReads
     List<Map> categoryGroups
     String planCurrency = 'USD'
@@ -54,6 +56,9 @@ class WalmartService_IT extends Specification {
             else if (suffix == '/transactions') { learningReads++; body = [data:[transactions:remote.values() as List]] }
             else {
                 String id = suffix.tokenize('/').last()
+                if (lowQuotaOnFinalRead && exchange.requestMethod == 'GET' && id == 'large' && ++largeReads == 2) {
+                    exchange.responseHeaders.set('X-Rate-Limit', '199/200')
+                }
                 if (stopBeforeSmallIntent && exchange.requestMethod=='GET' && id=='small' && writes.size()==1) {
                     exchange.sendResponseHeaders(503,-1); exchange.close(); return
                 }
@@ -905,6 +910,35 @@ class WalmartService_IT extends Specification {
 
         then:
         writes*.id==['large','small']
+    }
+
+    def 'quota before the first Walmart write does not freeze the allocation'() {
+        given:
+        def order = WalmartFixture.order()
+        def txs = WalmartFixture.transactions()
+        txs.each { remote[it.id] = WalmartFixture.remote(it) }
+        lowQuotaOnFinalRead = true
+
+        when:
+        new TransactionProcessor(config).processWalmartMatches(new AmazonTransactionMatcher().findWalmartMatches(txs,[order]),ynab,false)
+
+        then:
+        thrown(IllegalStateException)
+        largeReads == 2
+        writes.empty
+        new WalmartJournal(config.walmartJournalFile).locked(true) { state, save ->
+            !state.plans['plan/123']?.frozen && !state.plans['plan/123']?.operations
+        }
+
+        when: 'the next run has quota and corrected receipt evidence'
+        lowQuotaOnFinalRead = false
+        ynab.close()
+        ynab = new YNABService(config)
+        order.items[0].title += ' corrected'
+        new TransactionProcessor(config).processWalmartMatches(new AmazonTransactionMatcher().findWalmartMatches(txs,[order]),ynab,false)
+
+        then:
+        writes*.id == ['large','small']
     }
 
     def 'restart never rebases an unattempted payment over human changes'() {

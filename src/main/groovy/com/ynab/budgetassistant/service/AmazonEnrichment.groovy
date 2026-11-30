@@ -169,6 +169,13 @@ class AmazonEnrichment {
                 if (!candidates[tx.id]) reasons << 'no_payment_amount_account_date_match'
                 stats.preview << [transaction_id:tx.id,reason:'no_eligible_match',matching_reasons:reasons.unique()]
             }
+            List<Map> chunk = []
+            Closure flush = { ->
+                if (chunk) {
+                    applyChunk(chunk,ynab,state,save,stats)
+                    chunk.clear()
+                }
+            }
             pairs.each { pair ->
                 YNABTransaction tx = pair.tx
                 AmazonOrder order = pair.order
@@ -189,7 +196,8 @@ class AmazonEnrichment {
                     stats.preview << [transaction_id:tx.id,reason:'parent_changed']; return
                 }
                 if (old?.pending) {
-                    if (GuardedTransactions.same(current,old.intent)) {
+                    flush()
+                    if (old.batch ? YNABService.confirmsBatchWrite(current,old) : GuardedTransactions.same(current,old.intent)) {
                         old.result = current; old.pending = false; old.status = old.target_status
                         if (!dryRun) save(state)
                     } else if (!GuardedTransactions.same(current,old.baseline)) {
@@ -203,7 +211,7 @@ class AmazonEnrichment {
                             stats.preview << [transaction_id:tx.id,reason:'pending_intent_drift']; return
                         }
                         stats.preview << [transaction_id:tx.id,reason:'resume_intent',changes:old.changes]
-                        if (!dryRun) apply(old,current,ynab,state,save,stats)
+                        if (!dryRun) apply(old,key,ynab,state,save,stats)
                         return
                     }
                 }
@@ -308,10 +316,15 @@ class AmazonEnrichment {
                     fingerprint:frozen,allocation_reason:plan.reason,
                     baseline:current,intent:current + changes,changes:changes,pending:true,target_status:status,
                     lines:plan.lines ?: [],order_id:order.orderId,order_date:order.orderDate,refund:event?.signed_cents > 0]
-                state.plans[key] = entry
-                save(state)
-                apply(entry,current,ynab,state,save,stats)
+                boolean batchable = YNABService.batchable(changes,current)
+                if (!batchable) flush()
+                entry.journal_key = key
+                if (batchable) {
+                    chunk << entry
+                    if (chunk.size() == YNABService.WRITE_CHUNK_SIZE) flush()
+                } else apply(entry,key,ynab,state,save,stats)
             }
+            flush()
             if (!dryRun && financial) save(state)
         }
         } catch (Exception failure) {
@@ -329,11 +342,45 @@ class AmazonEnrichment {
         stats
     }
 
-    private static void apply(Map entry, Map current, YNABService ynab, Map state, Closure save, Map stats) {
-        // Save has already completed. A lost response is not permission to send again.
+    private static void applyChunk(List<Map> chunk, YNABService ynab, Map state, Closure save, Map stats) {
+        if (chunk.size() == 1) {
+            apply(chunk[0], chunk[0].journal_key as String, ynab, state, save, stats)
+            return
+        }
+        ynab.requireRequestBudget(2 * chunk.size() + 1)
+        List<Map> fresh = chunk.findAll { entry ->
+            String id = entry.baseline.id
+            if (GuardedTransactions.same(ynab.getTransaction(id), entry.baseline)) return true
+            stats.preview << [transaction_id:id,reason:'parent_changed_before_write']
+            false
+        }
+        if (!fresh) return
+        ynab.requireRequestBudget(1 + fresh.size())
+        fresh.each { entry ->
+            entry.batch = true
+            state.plans[entry.remove('journal_key')] = entry
+        }
+        save(state)
+        Map confirmed = ynab.patchTransactions(fresh)
+        fresh.each { entry ->
+            String id = entry.baseline.id
+            if (confirmed[id]) complete(entry, confirmed[id], state, save, stats)
+            else stats.preview << [transaction_id:id,reason:'write_not_confirmed']
+        }
+        ynab.checkRateLimit()
+        if (confirmed.size() != fresh.size()) throw new IllegalStateException('Amazon batch has unconfirmed durable intents')
+    }
+
+    private static void apply(Map entry, String key, YNABService ynab, Map state, Closure save, Map stats) {
+        Map current = entry.baseline
         String ref = ItemClassificationService.fingerprint(current.id).take(16)
         if (!GuardedTransactions.same(ynab.getTransaction(current.id),entry.baseline)) {
             stats.preview << [transaction_id:current.id,reason:'parent_changed_before_write']; return
+        }
+        ynab.requireRequestBudget(2)
+        if (entry.remove('journal_key')) {
+            state.plans[key] = entry
+            save(state)
         }
         try { ynab.putTransaction(current.id,entry.changes) }
         catch (Exception failure) { LOG.warn('Amazon write response uncertain: ref={} exception_type={}; checking durable intent, not replaying',ref,failure.class.simpleName) }
@@ -343,12 +390,16 @@ class AmazonEnrichment {
             LOG.warn('Amazon write readback failed: ref={} exception_type={}; durable intent remains pending',ref,failure.class.simpleName)
             throw failure
         }
-        if (!GuardedTransactions.same(after,entry.intent)) {
+        if (!(entry.batch ? YNABService.confirmsBatchWrite(after,entry) : GuardedTransactions.same(after,entry.intent))) {
             stats.preview << [transaction_id:current.id,reason:'write_not_confirmed']; return
         }
+        complete(entry,after,state,save,stats)
+    }
+
+    private static void complete(Map entry, Map after, Map state, Closure save, Map stats) {
         entry.result = after; entry.pending = false; entry.status = entry.target_status
-        save(state); stats.updated++; stats.completed << current.id
-        LOG.info('Amazon write verified: ref={} status={}',ref,entry.status)
+        save(state); stats.updated++; stats.completed << after.id
+        LOG.info('Amazon write verified: ref={} status={}',ItemClassificationService.fingerprint(after.id).take(16),entry.status)
     }
 
     private boolean claimed(Map state, String transactionId, Map event) {

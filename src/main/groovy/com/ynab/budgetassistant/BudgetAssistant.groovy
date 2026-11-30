@@ -25,7 +25,7 @@ class BudgetAssistant {
                 def ynab = new YNABService(setupConfig)
                 try { com.ynab.budgetassistant.service.CategoryOnboarding.selectAmazonPaymentAccount(file.toPath(),ynab,
                     new BufferedReader(new InputStreamReader(System.in)),new PrintWriter(System.out,true)) }
-                finally { ynab.close() }
+                finally { ynab.logRequestCounts(); ynab.close() }
                 return
             }
             if (args && args[0] in ['--amazon-setup','--amazon-categories']) {

@@ -22,11 +22,15 @@ class AmazonEnrichment_IT extends Specification {
     Configuration config
     Map remote = [:]
     List<Map> writes = []
+    List<List<Map>> batches = []
+    List<String> requests = []
     int learningReads
     boolean loseResponse
     boolean failReadback
     boolean failedRead
     boolean rejectWrite
+    boolean malformedBatchDetail
+    boolean hideAcceptedSplit
     final diagnostics = new ListAppender()
     def setup() {
         diagnostics.start()
@@ -34,11 +38,24 @@ class AmazonEnrichment_IT extends Specification {
         server = HttpServer.create(new InetSocketAddress('127.0.0.1',0),0)
         server.createContext('/v1/plans/plan') { ex ->
             String path = ex.requestURI.path - '/v1/plans/plan'
+            requests << "${ex.requestMethod} ${path.replaceFirst('/transactions/.+', '/transactions/{id}')}".toString()
             Map response
             if (path == '/settings') response = [data:[settings:[currency_format:[iso_code:'USD']]]]
             else if (path == '/accounts') response = [data:[accounts:[[id:'account',on_budget:true,closed:false,deleted:false]]]]
             else if (path == '/categories') response = [data:[category_groups:[[name:'Spending',categories:[[id:'e',name:'Electronics'],[id:'pets',name:'Pets']]]]]]
-            else if (path == '/transactions') { learningReads++; response = [data:[transactions:remote.values() as List]] }
+            else if (path == '/transactions' && ex.requestMethod == 'PATCH') {
+                List<Map> chunk = json.readValue(ex.requestBody,Map).transactions
+                batches << chunk
+                def rows = chunk.collect { op ->
+                    Map change = op.findAll { k,v -> k != 'id' }
+                    writes << change
+                    updateRemote(op.id as String, change)
+                    remote[op.id]
+                }
+                if (hideAcceptedSplit) { ex.close(); return }
+                if (malformedBatchDetail) rows = rows.collect { it.subtransactions ? it + [subtransactions:[null]] : it }
+                response = [data:[transaction_ids:chunk*.id, transactions:rows]]
+            } else if (path == '/transactions') { learningReads++; response = [data:[transactions:remote.values() as List]] }
             else {
                 String id = path.tokenize('/').last()
                 if (ex.requestMethod == 'GET' && failedRead) { failedRead = false; ex.sendResponseHeaders(503,-1); ex.close(); return }
@@ -46,13 +63,13 @@ class AmazonEnrichment_IT extends Specification {
                     Map change = json.readValue(ex.requestBody,Map).transaction
                     writes << change
                     if (rejectWrite) { ex.sendResponseHeaders(503,-1); ex.close(); return }
-                    remote[id] += json.readValue(json.writeValueAsString(change),Map)
-                    remote[id].subtransactions?.eachWithIndex { row,i -> row.id = "${id}-${i}".toString(); row.deleted = false }
-                    if (remote[id].subtransactions) remote[id].category_id = 'split'
+                    updateRemote(id, change)
                     if (failReadback) { failedRead = true; failReadback = false }
                     if (loseResponse) { loseResponse = false; ex.close(); return }
                 }
-                response = [data:[transaction:remote[id]]]
+                Map row = remote[id]
+                if (hideAcceptedSplit && row.subtransactions) row = row.findAll { k,v -> k != 'subtransactions' } + [category_id:null]
+                response = [data:[transaction:row]]
             }
             byte[] bytes = json.writeValueAsBytes(response)
             ex.sendResponseHeaders(200,bytes.length)
@@ -71,6 +88,21 @@ class AmazonEnrichment_IT extends Specification {
         LoggerFactory.getLogger(AmazonEnrichment).detachAppender(diagnostics)
         diagnostics.stop()
         ynab?.close(); server?.stop(0)
+    }
+
+    private void reportRequests(String phase) {
+        println "HTTP FIXTURE ${phase}: ${requests.size()} ${requests.countBy { it }}"
+        requests.clear()
+    }
+
+    private void updateRemote(String id, Map change) {
+        remote[id] += json.readValue(json.writeValueAsString(change),Map)
+        if (change.subtransactions) {
+            remote[id].subtransactions.eachWithIndex { row,i ->
+                row.id = "${id}-${i}".toString(); row.transaction_id = id; row.deleted = false
+            }
+            remote[id].category_id = 'split'
+        }
     }
 
     def 'purchase #sign writes exact item splits and restarts without replay after a lost response'() {
@@ -99,8 +131,10 @@ class AmazonEnrichment_IT extends Specification {
         diagnostics.list*.formattedMessage.any { it.contains('Amazon write readback failed:') && it.contains('durable intent remains pending') }
 
         when: 'opting out still permits read-back confirmation of an accepted write'
+        reportRequests("split-${sign}-initial")
         config.amazonEnrichment = 'memo_only'
         def restarted = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+        reportRequests("split-${sign}-restart")
 
         then:
         writes.size() == 1
@@ -128,6 +162,7 @@ class AmazonEnrichment_IT extends Specification {
 
         when:
         def preview = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,true)
+        reportRequests('explicit-null-preview')
 
         then:
         preview.preview[0].changes.containsKey('category_id')
@@ -139,6 +174,7 @@ class AmazonEnrichment_IT extends Specification {
         when:
         loseResponse = true
         def fallback = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+        reportRequests('explicit-null-lost-response')
 
         then:
         writes == [preview.preview[0].changes]
@@ -149,6 +185,7 @@ class AmazonEnrichment_IT extends Specification {
         when:
         order.financialEvidence = AmazonFixture.order().financialEvidence
         new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+        reportRequests('explicit-null-to-split')
 
         then:
         writes.size() == 2
@@ -260,7 +297,7 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx.approved == true
     }
 
-    def 'refunded purchases keep original splits while credits require separate completed item evidence: #completed'() {
+    def 'refunded purchases keep original splits while credits require separate completed item evidence: #completed / #malformed'() {
         given:
         def order = orderBased()
         order.financialEvidence.fields = [refund_total:6500L]
@@ -269,12 +306,21 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
         remote.credit = AmazonEnrichment.snapshot(AmazonFixture.transaction('credit',21670L))
         Map creditBaseline = new LinkedHashMap(remote.credit)
+        malformedBatchDetail = malformed
 
         when:
         def result = new AmazonEnrichment(config).process([transaction('tx'),transaction('credit')],[order],ynab,false)
+        if (completed && !malformed) println "HTTP FIXTURE mixed-financial: ${requests.size()} ${requests.countBy { it }}"
 
         then:
         result.updated == (completed ? 2 : 1)
+        if (completed) {
+            assert batches.size() == 1
+            assert batches[0]*.id.toSet() == ['tx','credit'] as Set
+            assert batches[0].every { it.containsKey('category_id') && it.category_id == null && !it.containsKey('approved') }
+            assert !requests.contains('PUT /transactions/{id}')
+            assert requests.count('GET /transactions/{id}') == (malformed ? 5 : 4)
+        } else assert batches.empty
         remote.tx.subtransactions*.amount == [-21670L,-43330L]
         remote.tx.subtransactions*.category_id == ['e','pets']
         remote.tx.amount == -65000L
@@ -300,7 +346,48 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx.subtransactions*.amount == [-21670L,-43330L]
 
         where:
-        completed << [false,true]
+        completed | malformed
+        false     | false
+        true      | false
+        true      | true
+    }
+
+    def 'a sparse parent read never permits replay of an accepted split'() {
+        given:
+        def order = orderBased()
+        order.financialEvidence.fields = [refund_total:6500L]
+        order.paymentEvents = [AmazonFixture.event(), AmazonFixture.event(2167L,'refund')]
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        remote.credit = AmazonEnrichment.snapshot(AmazonFixture.transaction('credit',21670L))
+        hideAcceptedSplit = true
+
+        when:
+        new AmazonEnrichment(config).process([transaction('tx'),transaction('credit')],[order],ynab,false)
+
+        then:
+        thrown(IllegalStateException)
+        batches.size() == 1
+        remote.tx.subtransactions*.amount == [-21670L,-43330L]
+
+        when:
+        def sparse = transaction('tx')
+        sparse.category_id = null
+        sparse.subtransactions = []
+        def restarted = new AmazonEnrichment(config).process([sparse],[order],ynab,false)
+
+        then:
+        restarted.preview*.reason.contains('parent_changed')
+        writes.size() == 2
+        !requests.contains('PUT /transactions/{id}')
+        new ProtectedJournal(config.amazonJournalFile).locked(true) { state,save -> state.plans['plan/tx'].pending }
+
+        when:
+        hideAcceptedSplit = false
+        new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == 2
+        new ProtectedJournal(config.amazonJournalFile).locked(true) { state,save -> !state.plans['plan/tx'].pending }
     }
 
     def 'order-first #shape allocation works without a ledger and marks only uncorroborated matches'() {
