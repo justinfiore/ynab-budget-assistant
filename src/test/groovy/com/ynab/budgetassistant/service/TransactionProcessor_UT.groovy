@@ -82,6 +82,18 @@ class TransactionProcessor_UT extends Specification {
         transactions*.memo == ['Original', null]
         processor.getUnprocessedTransactions(transactions)*.id == ['a', 'b']
 
+        when: 'a later discovery reflects the user editing the memo and approval'
+        transactions[0].memo = 'Edited by user'
+        transactions[0].approved = 'false'
+        new TransactionProcessor(mockConfig).addAmazonLoginNotices([transactions[0]], service, false)
+
+        then:
+        1 * service.getTransaction('a') >> { AmazonEnrichment.snapshot(transactions[0]) }
+        1 * service.patchTransactions({ it*.changes == [[memo:'Edited by user | ' + AmazonAuthNotice.MESSAGE]] }) >>
+            { args -> [a:args[0][0].intent] }
+        transactions[0].memo == 'Edited by user | ' + AmazonAuthNotice.MESSAGE
+        !transactions[0].isApproved()
+
         where:
         throwsFailure << [false, true]
     }

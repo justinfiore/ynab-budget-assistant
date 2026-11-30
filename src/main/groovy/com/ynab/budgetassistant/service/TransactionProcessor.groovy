@@ -105,11 +105,15 @@ class TransactionProcessor {
                             tx.memo = current.memo
                             return
                         }
-                        if (state.plans[key]?.pending || !GuardedTransactions.same(current, old ? old.baseline : AmazonEnrichment.snapshot(tx))) return
+                        if (state.plans[key]?.pending || !GuardedTransactions.same(current, AmazonEnrichment.snapshot(tx))) return
+                        if (old && !GuardedTransactions.same(current, old.baseline)) old = null
+                        if (!old && (memo.length() > 500 || AmazonAuthNotice.containsNotice(current.memo as String) ||
+                            !(tx.getApproved() in ['true', 'false']))) return
                         Map changes = [memo:memo] // Never echo the discovery snapshot's approval flag.
                         chunk[key] = old ?: [baseline:current, intent:current + changes, changes:changes]
                     }
                     if (!chunk) return
+                    ynabService.requireRequestBudget(1 + chunk.size())
                     pending.putAll(chunk)
                     save(state)
                     Map confirmed = ynabService.patchTransactions(chunk.values().toList()) ?: [:]

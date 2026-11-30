@@ -155,11 +155,16 @@ class YNABService {
     }
 
     String getWalmartPlanCurrency() {
-        getPlanCurrency()
+        fetchPlanCurrency()
     }
 
     String getPlanCurrency() {
         if (workflowCacheEnabled && currencyCache != null) return currencyCache
+        fetchPlanCurrency()
+    }
+
+    private String fetchPlanCurrency() {
+        currencyCache = null
         try {
             def iso = guardedRequest('GET', '/settings').data?.settings?.currency_format?.iso_code
             if (!(iso instanceof String) || !(iso ==~ /[A-Z]{3}/)) return null
@@ -231,7 +236,7 @@ class YNABService {
             String id = op.baseline.id
             List details = data?.transactions instanceof List ? data.transactions.findAll { it instanceof Map && it.id == id } : []
             Map after = details.size() == 1 && data.transaction_ids instanceof List && data.transaction_ids.count(id) == 1 ? details[0] : null
-            if (!after?.keySet()?.containsAll(op.intent.keySet()) || !confirmsBatchWrite(after, op)) {
+            if (!confirmsBatchWrite(after, op)) {
                 try { after = getTransaction(id) }
                 catch (Exception failure) {
                     // Keep earlier confirmations even if a later fallback read hits the quota.
@@ -244,8 +249,8 @@ class YNABService {
         confirmed
     }
 
-    private static boolean confirmsBatchWrite(Map after, Map op) {
-        if (!GuardedTransactions.same(after, op.intent as Map)) return false
+    static boolean confirmsBatchWrite(Map after, Map op) {
+        if (!after?.keySet()?.containsAll(op.intent.keySet()) || !GuardedTransactions.same(after, op.intent as Map)) return false
         if (!op.changes.containsKey('subtransactions')) return true
         def rows = after.subtransactions
         rows.every { it.id && it.transaction_id == after.id && it.deleted == false } && rows*.id.toSet().size() == rows.size()

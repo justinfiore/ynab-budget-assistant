@@ -29,6 +29,7 @@ class AmazonEnrichment_IT extends Specification {
     boolean failReadback
     boolean failedRead
     boolean rejectWrite
+    boolean malformedBatchDetail
     final diagnostics = new ListAppender()
     def setup() {
         diagnostics.start()
@@ -50,6 +51,7 @@ class AmazonEnrichment_IT extends Specification {
                     updateRemote(op.id as String, change)
                     remote[op.id]
                 }
+                if (malformedBatchDetail) rows = rows.collect { it.subtransactions ? it + [subtransactions:[null]] : it }
                 response = [data:[transaction_ids:chunk*.id, transactions:rows]]
             } else if (path == '/transactions') { learningReads++; response = [data:[transactions:remote.values() as List]] }
             else {
@@ -291,7 +293,7 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx.approved == true
     }
 
-    def 'refunded purchases keep original splits while credits require separate completed item evidence: #completed'() {
+    def 'refunded purchases keep original splits while credits require separate completed item evidence: #completed / #malformed'() {
         given:
         def order = orderBased()
         order.financialEvidence.fields = [refund_total:6500L]
@@ -300,10 +302,11 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
         remote.credit = AmazonEnrichment.snapshot(AmazonFixture.transaction('credit',21670L))
         Map creditBaseline = new LinkedHashMap(remote.credit)
+        malformedBatchDetail = malformed
 
         when:
         def result = new AmazonEnrichment(config).process([transaction('tx'),transaction('credit')],[order],ynab,false)
-        if (completed) println "HTTP FIXTURE mixed-financial: ${requests.size()} ${requests.countBy { it }}"
+        if (completed && !malformed) println "HTTP FIXTURE mixed-financial: ${requests.size()} ${requests.countBy { it }}"
 
         then:
         result.updated == (completed ? 2 : 1)
@@ -312,7 +315,7 @@ class AmazonEnrichment_IT extends Specification {
             assert batches[0]*.id.toSet() == ['tx','credit'] as Set
             assert batches[0].every { it.containsKey('category_id') && it.category_id == null && !it.containsKey('approved') }
             assert !requests.contains('PUT /transactions/{id}')
-            assert requests.count('GET /transactions/{id}') == 4 // Two preflight reads per ID, no read-back needed.
+            assert requests.count('GET /transactions/{id}') == (malformed ? 5 : 4)
         } else assert batches.empty
         remote.tx.subtransactions*.amount == [-21670L,-43330L]
         remote.tx.subtransactions*.category_id == ['e','pets']
@@ -339,7 +342,10 @@ class AmazonEnrichment_IT extends Specification {
         remote.tx.subtransactions*.amount == [-21670L,-43330L]
 
         where:
-        completed << [false,true]
+        completed | malformed
+        false     | false
+        true      | false
+        true      | true
     }
 
     def 'order-first #shape allocation works without a ledger and marks only uncorroborated matches'() {

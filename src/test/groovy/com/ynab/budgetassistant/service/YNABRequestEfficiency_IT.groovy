@@ -24,6 +24,7 @@ class YNABRequestEfficiency_IT extends Specification {
     String quota
     int patchStatus = 200
     String approveOnSecondRead
+    String changedCurrency
 
     def setup() {
         server = HttpServer.create(new InetSocketAddress('127.0.0.1', 0), 0)
@@ -35,7 +36,8 @@ class YNABRequestEfficiency_IT extends Specification {
             if (limit) { ex.sendResponseHeaders(429, -1); ex.close(); return }
             Map body
             if (path == '/accounts') body = [data:[accounts:[[id:'account', on_budget:true]]]]
-            else if (path == '/settings') body = [data:[settings:[currency_format:[iso_code:'USD']]]]
+            else if (path == '/settings') body = [data:[settings:[currency_format:[
+                iso_code:requests.count('GET /settings') > 1 && changedCurrency ? changedCurrency : 'USD']]]]
             else if (path == '/categories') body = [data:[category_groups:[[name:'Group', categories:[[id:'cat', name:'Fixture category']]]]]]
             else if (path == '/transactions' && ex.requestMethod == 'GET') body = [data:[transactions:remote.values().findAll { !since || it.date >= since }]]
             else if (path == '/transactions' && ex.requestMethod == 'PATCH') {
@@ -121,8 +123,9 @@ class YNABRequestEfficiency_IT extends Specification {
         config.lookBackDays = 14
         config.dryRun = scenario == 'dry'
         if (scenario == 'approval-race') approveOnSecondRead = 'a2'
+        if (scenario == 'currency-race') changedCurrency = 'CAD'
         def walmartOrder = WalmartFixture.order()
-        if (scenario in ['burst', 'dry', 'edge', 'incomplete']) {
+        if (scenario in ['burst', 'dry', 'edge', 'incomplete', 'currency-race']) {
             config.walmartEnabled = config.sheetzEnabled = config.sheetzMemoWrites = config.sheetzCategoryWrites = true
             config.walmartJournalFile = new File(directory, 'walmart.json').path
             config.walmartPaymentAccounts = ['CREDITCARD:VISA:1234':'account']
@@ -143,7 +146,7 @@ class YNABRequestEfficiency_IT extends Specification {
                 remote.competitor = SheetzEnrichment_UT.snapshot(competitor)
                 records << SheetzEnrichment_UT.record('RETAIL_FUEL', targetDate.minusDays(3).toString() + 'T12:00:00-05:00')
             }
-            if (scenario == 'incomplete') records << [orderType:'UNKNOWN']
+            if (scenario in ['incomplete', 'currency-race']) records << [orderType:'UNKNOWN']
             bridge.text = "cat >/dev/null\ncat <<'FIXTURE'\n${json.writeValueAsString([orders:records])}\nFIXTURE\n"
             config.sheetzAccounts = ['account']
             config.sheetzPythonExecutable = 'sh'
@@ -170,23 +173,25 @@ class YNABRequestEfficiency_IT extends Specification {
             assert remote.a2.approved && remote.a2.memo == 'Keep me'
         }
         remote.values().count { it.id in ['large','small'] && it.memo?.contains('www.walmart.com/orders/123') } == (scenario in ['burst','edge','incomplete'] ? 2 : 0)
-        remote.sheetz?.category_id == (scenario in ['edge','incomplete','dry'] ? 'cat' : null)
+        remote.sheetz?.category_id == (scenario in ['edge','incomplete','dry','currency-race'] ? 'cat' : null)
+        if (scenario == 'currency-race') assert requests.count('GET /settings') == 2
         remote.sheetz?.memo?.contains(SheetzEnrichment.NOTICE) == (scenario == 'burst' ? true : null)
         remote.competitor?.memo == null
         new ProtectedJournal(config.amazonJournalFile).locked(true) { state, save ->
-            state.plans.size() == (scenario in ['dry','noop'] ? 0 : orders.size()) &&
-                state.plans.findAll { it.value.pending }.keySet() == (scenario == 'approval-race' ? ['plan/a2'] : []) as Set
+            state.plans.size() == (scenario in ['dry','noop'] ? 0 : orders.size() - (scenario == 'approval-race' ? 1 : 0)) &&
+                !state.plans.values().any { it.pending }
         }
 
         where:
         scenario         | ceiling
         'noop'           | 1
         'single'         | 6
-        'burst'          | 42
-        'dry'            | 17
-        'edge'           | 39
-        'incomplete'     | 39
+        'burst'          | 43
+        'dry'            | 18
+        'edge'           | 40
+        'incomplete'     | 40
         'approval-race'  | 28
+        'currency-race'  | 43
     }
 
     def 'workflow shares metadata and historical snapshot but refreshes after writes'() {

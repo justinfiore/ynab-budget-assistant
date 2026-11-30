@@ -6,10 +6,10 @@ Measured at the loopback HTTP servers in `YNABRequestEfficiency_IT` and `AmazonE
 | --- | ---: | ---: |
 | Cold no-op | 1 | 1 |
 | Single Amazon memo | 6 | 6 |
-| Three retailers: 12 Amazon memos, two Walmart links, one Sheetz fallback | 66 | 42 |
-| Same three retailers, dry run | 19 | 17 |
-| Sheetz lookback-edge competitor | 63 | 39 |
-| Incomplete Sheetz feed | 63 | 39 |
+| Three retailers: 12 Amazon memos, two Walmart links, one Sheetz fallback | 66 | 43 |
+| Same three retailers, dry run | 19 | 18 |
+| Sheetz lookback-edge competitor | 63 | 40 |
+| Incomplete Sheetz feed | 63 | 40 |
 | Amazon approval changes before dispatch | 48 | 28 |
 | Amazon confirmation reaches 429, then restart | 6 + 7 | 8 + 4 |
 | Amazon loses the first accepted memo-write response, then restart | 10 + 4 | 9 + 4 |
@@ -19,7 +19,7 @@ Measured at the loopback HTTP servers in `YNABRequestEfficiency_IT` and `AmazonE
 | Amazon mixed explicit null and new split at the enrichment boundary | 11 | 8 |
 | Amazon payment account setup, Amazon categories, Walmart categories | 2 each | 2 each |
 
-Burst breakdown (baseline → optimized): dated discovery GET 2 → 2, settings GET 3 → 1, accounts GET 1 → 1, categories GET 1 → 1, point GET 44 → 32, point PUT 15 → 3, collection PATCH 0 → 2. The 429 fixture applies the first dispatch before rejecting confirmation: that dispatch covers one parent on baseline and two on optimized. Both ultimately confirm the same two journal entries without rewriting an already-applied parent. The optimized first run makes two more requests for fresh checks on the second parent; the restart makes three fewer.
+Burst breakdown (baseline → optimized): dated discovery GET 2 → 2, settings GET 3 → 2, accounts GET 1 → 1, categories GET 1 → 1, point GET 44 → 32, point PUT 15 → 3, collection PATCH 0 → 2. Walmart still freshly rechecks currency before enrichment. The 429 fixture applies the first dispatch before rejecting confirmation: that dispatch covers one parent on baseline and two on optimized. Both ultimately confirm the same two journal entries without rewriting an already-applied parent. The optimized first run makes two more requests for fresh checks on the second parent; the restart makes three fewer.
 
 The lost-response and partial-application memo fixtures each start with one dated discovery GET and one accounts GET. On the initial run, the baseline makes six point GETs and two PUTs. After response loss, the optimized run makes six point GETs and one PATCH (both rows need read-back); for partial application it makes five point GETs and one PATCH (only the unconfirmed row needs read-back). Restart adds two point GETs in both cases, plus one discovery GET and one accounts GET. Only the partial case adds another two point GETs and one PUT, to validate, apply, and confirm the previously unapplied second row. Both versions apply each memo exactly once and finish with both journal entries confirmed.
 
