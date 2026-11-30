@@ -292,6 +292,9 @@ class YNABService {
                 throw new IllegalStateException("YNAB request failed with HTTP ${status}")
             }
             try {
+                if (method == 'GET' && suffix.startsWith('/transactions?')) {
+                    return response.entity.content.withCloseable { objectMapper.readValue(it, Map) }
+                }
                 String text = EntityUtils.toString(response.entity, 'UTF-8', 8388608)
                 objectMapper.readValue(text, Map)
             } catch (Exception failure) {

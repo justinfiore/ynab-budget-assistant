@@ -76,6 +76,25 @@ class YNABRequestEfficiency_IT extends Specification {
 
     def cleanup() { service?.close(); server?.stop(0) }
 
+    def 'dated discovery parses the entire large response'() {
+        given:
+        String memo = 'a' * 500
+        String date = LocalDate.now().toString()
+        remote = (1..17000).collectEntries { i ->
+            String id = "tx-${i}"
+            [(id):[id:id, date:date, memo:memo]]
+        }
+
+        when:
+        def transactions = service.getTransactions(20)
+
+        then:
+        requests == ['GET /transactions?since_date']
+        transactions.size() == 17000
+        transactions.last().id == 'tx-17000'
+        transactions.last().memo == memo
+    }
+
     def 'offline onboarding revalidates before saving: #flow'() {
         given:
         File file = new File(directory, 'config.yml')
@@ -277,6 +296,7 @@ class YNABRequestEfficiency_IT extends Specification {
         given:
         outcome = mode
         patchStatus = 209
+        remote.old.subtransactions = []
         remote.other = remote.old + [id:'other', memo:'keep']
         def ops = remote.values().collect { row ->
             def changes = row.id == 'other' ? [memo:'notice', category_id:'cat', approved:true] : [memo:'notice']

@@ -3,7 +3,8 @@ package com.ynab.budgetassistant.service
 /** Read-back comparison shared by journaled writes. Never retries an unknown outcome. */
 class GuardedTransactions {
     static boolean same(Map actual, Map expected) {
-        if (!actual || !expected) return false
+        // Missing split data is not proof that the parent is unsplit.
+        if (!(actual?.subtransactions instanceof List) || !expected) return false
         if ([actual.subtransactions, expected.subtransactions].any { rows ->
             rows != null && (!(rows instanceof List) || !rows.every { it instanceof Map })
         }) return false

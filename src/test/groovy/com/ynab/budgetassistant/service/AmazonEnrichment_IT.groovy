@@ -30,6 +30,7 @@ class AmazonEnrichment_IT extends Specification {
     boolean failedRead
     boolean rejectWrite
     boolean malformedBatchDetail
+    boolean hideAcceptedSplit
     final diagnostics = new ListAppender()
     def setup() {
         diagnostics.start()
@@ -51,6 +52,7 @@ class AmazonEnrichment_IT extends Specification {
                     updateRemote(op.id as String, change)
                     remote[op.id]
                 }
+                if (hideAcceptedSplit) { ex.close(); return }
                 if (malformedBatchDetail) rows = rows.collect { it.subtransactions ? it + [subtransactions:[null]] : it }
                 response = [data:[transaction_ids:chunk*.id, transactions:rows]]
             } else if (path == '/transactions') { learningReads++; response = [data:[transactions:remote.values() as List]] }
@@ -65,7 +67,9 @@ class AmazonEnrichment_IT extends Specification {
                     if (failReadback) { failedRead = true; failReadback = false }
                     if (loseResponse) { loseResponse = false; ex.close(); return }
                 }
-                response = [data:[transaction:remote[id]]]
+                Map row = remote[id]
+                if (hideAcceptedSplit && row.subtransactions) row = row.findAll { k,v -> k != 'subtransactions' } + [category_id:null]
+                response = [data:[transaction:row]]
             }
             byte[] bytes = json.writeValueAsBytes(response)
             ex.sendResponseHeaders(200,bytes.length)
@@ -346,6 +350,44 @@ class AmazonEnrichment_IT extends Specification {
         false     | false
         true      | false
         true      | true
+    }
+
+    def 'a sparse parent read never permits replay of an accepted split'() {
+        given:
+        def order = orderBased()
+        order.financialEvidence.fields = [refund_total:6500L]
+        order.paymentEvents = [AmazonFixture.event(), AmazonFixture.event(2167L,'refund')]
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        remote.credit = AmazonEnrichment.snapshot(AmazonFixture.transaction('credit',21670L))
+        hideAcceptedSplit = true
+
+        when:
+        new AmazonEnrichment(config).process([transaction('tx'),transaction('credit')],[order],ynab,false)
+
+        then:
+        thrown(IllegalStateException)
+        batches.size() == 1
+        remote.tx.subtransactions*.amount == [-21670L,-43330L]
+
+        when:
+        def sparse = transaction('tx')
+        sparse.category_id = null
+        sparse.subtransactions = []
+        def restarted = new AmazonEnrichment(config).process([sparse],[order],ynab,false)
+
+        then:
+        restarted.preview*.reason.contains('parent_changed')
+        writes.size() == 2
+        !requests.contains('PUT /transactions/{id}')
+        new ProtectedJournal(config.amazonJournalFile).locked(true) { state,save -> state.plans['plan/tx'].pending }
+
+        when:
+        hideAcceptedSplit = false
+        new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == 2
+        new ProtectedJournal(config.amazonJournalFile).locked(true) { state,save -> !state.plans['plan/tx'].pending }
     }
 
     def 'order-first #shape allocation works without a ledger and marks only uncorroborated matches'() {

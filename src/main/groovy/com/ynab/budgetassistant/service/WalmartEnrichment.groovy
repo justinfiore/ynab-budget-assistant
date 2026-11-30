@@ -167,12 +167,6 @@ class WalmartEnrichment {
                     entry.frozen ? (!eligible || !same(remote[op.transaction_id], entry.baselines?.get(op.transaction_id))) :
                         !initial(snapshot, remote[op.transaction_id], accounts, refunds, config.walmartAllowApprovedUncategorized)
                 }) { stats.preview << [order_id: orderId, reason: 'parent_changed']; return }
-                if (plan.eligible && !entry.frozen) {
-                    // Freeze every original parent, including operations not yet attempted.
-                    entry.baselines = remote
-                    entry.frozen = true
-                    save(state)
-                }
                 for (Map op : operations) {
                     String id = op.transaction_id
                     Map previous = entry.operations[id]
@@ -192,15 +186,20 @@ class WalmartEnrichment {
                         if (!same(current, previous.baseline)) break
                     }
                     def match = group.find { it.ynabTransaction.id == id }
-                    if (plan.eligible ? (!accounts.contains(current.account_id) || !same(current, entry.baselines?.get(id))) :
+                    if (plan.eligible ? (!accounts.contains(current.account_id) || !same(current, (entry.frozen ? entry.baselines : remote)?.get(id))) :
                         !(previous?.link ? same(current,previous.result ?: previous.intent) : initial(match.ynabTransaction, current, null))) break
                     Map changes = plan.eligible ? WalmartAllocation.payload(current, op) : [memo: op.memo]
                     if (current.memo == op.memo && !plan.eligible) continue
+                    ynab.requireRequestBudget(2)
                     Map intent = current + changes
                     def operation = [baseline: current, intent: intent, pending: true, allocating: plan.eligible,
                         allocation: false, link: false, lines: op.lines ?: []]
                     entry.operations[id] = operation
-                    if (plan.eligible) entry.frozen = true
+                    if (plan.eligible && !entry.frozen) {
+                        // Freeze every original parent together with the first admitted write intent.
+                        entry.baselines = remote
+                        entry.frozen = true
+                    }
                     save(state) // durable intent before PUT; network errors have unknown outcomes
                     try { ynab.putWalmartTransaction(id, changes) } catch (Exception ignored) { }
                     Map after = ynab.getWalmartTransaction(id)
@@ -233,6 +232,7 @@ class WalmartEnrichment {
                 cleanup = [baseline:current,intent:current + [memo:clean]]
                 stats.preview << [transaction_id:id,reason:'funding_notice_recovered',changes:[memo:clean]]
                 if (dryRun) return
+                ynab.requireRequestBudget(2)
                 saved.notice_cleanup = cleanup
                 save(state)
             }
