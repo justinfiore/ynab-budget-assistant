@@ -33,7 +33,7 @@ class CategoryOnboarding {
         }
         def ynab = new YNABService(config)
         try { selectCategories(file.toPath(), ynab, input, output, pending, retailer) }
-        finally { if (pending.secret) Arrays.fill((char[])pending.secret, (char)0); ynab.close() }
+        finally { if (pending.secret) Arrays.fill((char[])pending.secret, (char)0); ynab.logRequestCounts(); ynab.close() }
     }
 
     static boolean selectCategories(Path file, YNABService ynab, BufferedReader input, PrintWriter output, Map pending = [:], String retailer = 'walmart') {
