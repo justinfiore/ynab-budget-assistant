@@ -12,6 +12,7 @@ budget:
 # Amazon Configuration
 retailers:
   amazon:
+    enabled: true  # Set false to pause all Amazon fetching and processing without disabling other retailers
     enrichment: "memo_only"  # Opt-in item_categories changes live budget balances even before approval
     journal_file: "amazon-journal.json"  # Protected intent, ownership and item provenance; keep across runs
     payment_accounts: {}  # Confirm with --amazon-payment-accounts; e.g. "python:visa:1234": "existing-account-id"

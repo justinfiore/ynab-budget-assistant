@@ -11,7 +11,7 @@ class ConfigSchema {
         max_input_bytes:Number, max_response_bytes:Number, batch_size:Number, concurrency:Number,
         max_requests:Number, max_retries:Number, acceptance:[probability:Number, confidence:Number, margin:Number]]
     static final Map RETAILERS = [
-        amazon:[email:String, email_password:String, forward_from_address:String, csv_file_path:String,
+        amazon:[enabled:Boolean, email:String, email_password:String, forward_from_address:String, csv_file_path:String,
             order_fetcher:String, enrichment:String, journal_file:String, payment_accounts:Map,
             categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean], refund_email_evidence:[enabled:Boolean],
             python:[executable:String, bridge_script:String, config_path:String, include_household_orders:Boolean,

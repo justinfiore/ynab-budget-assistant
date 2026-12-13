@@ -1,5 +1,10 @@
 # Amazon enrichment: setup and safety
 
+Set `retailers.amazon.enabled: false` to pause Amazon order fetching, enrichment
+and login notices while Walmart and Sheetz continue with their own settings.
+Amazon is enabled by default. Keep the Amazon configuration, session and journal
+in place so it can be resumed by setting `enabled: true` after a cooldown.
+
 Amazon defaults to `retailers.amazon.enrichment: memo_only`. This updates summaries and
 links, not categories. The optional `item_categories` mode writes categories or
 item splits into the **live budget**, affecting available balances immediately

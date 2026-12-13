@@ -106,7 +106,7 @@ class BudgetAssistant {
      */
     private static List<Object> initializeServices(Configuration config) {
         YNABService ynabService = new YNABService(config)
-        AmazonService amazonService = new AmazonService(config)
+        AmazonService amazonService = config.amazonEnabled ? new AmazonService(config) : null
         WalmartService walmartService = config.walmartEnabled ? new WalmartService(config) : null
         AmazonTransactionMatcher matcher = new AmazonTransactionMatcher()
         TransactionProcessor processor = new TransactionProcessor(config)
@@ -124,11 +124,15 @@ class BudgetAssistant {
         def ynabTransactions = ynabService.getTransactions() ?: []
         logger.info("Found ${ynabTransactions.size()} YNAB transactions")
         
-        logger.info("Fetching Amazon orders...")
         def amazonOrders = []
-        try { amazonOrders = amazonService.getOrders() ?: [] }
-        catch (Exception ignored) { logger.warn('Amazon retrieval failed; continuing independent Walmart processing') }
-        logger.info("Found ${amazonOrders.size()} Amazon orders")
+        if (config.amazonEnabled) {
+            logger.info("Fetching Amazon orders...")
+            try { amazonOrders = amazonService.getOrders() ?: [] }
+            catch (Exception ignored) { logger.warn('Amazon retrieval failed; continuing independent Walmart processing') }
+            logger.info("Found ${amazonOrders.size()} Amazon orders")
+        } else {
+            logger.info('Amazon integration is disabled; skipping Amazon fetching and processing')
+        }
         
         // Fetch Walmart orders if enabled
         def walmartOrders = []
@@ -149,40 +153,42 @@ class BudgetAssistant {
         def unprocessedTransactions = processor.getUnprocessedTransactions(ynabTransactions) ?: []
         logger.info("Found ${unprocessedTransactions.size()} unprocessed transactions")
         
-        // Match and process Amazon orders
-        logger.info("Matching transactions with Amazon orders...")
-        def amazonMatches = matcher.findMatches(unprocessedTransactions, amazonOrders) ?: []
-        logger.info("Found ${amazonMatches.size()} potential Amazon matches")
-        
-        def amazonStats
-        try { amazonStats = processor.processAmazonTransactions(ynabTransactions,amazonOrders,ynabService,config.isDryRun()) }
-        catch (Exception ignored) { logger.warn('Amazon enrichment stopped safely; continuing independent Walmart processing') }
-        amazonStats = amazonStats ?: [
-            updated: 0,
-            high_confidence: 0,
-            medium_confidence: 0,
-            low_confidence: 0
-        ]
-        
-        if (config.isDryRun()) {
-            def preview = amazonStats.preview ?: []
-            def json = new ObjectMapper()
-            logger.info('Amazon dry-run amounts in YNAB milliunits (1000 = 1 currency unit)')
-            preview.each { logger.info('Amazon dry-run preview: {}',json.writeValueAsString(it)) }
-            int proposed = preview.findAll { it.changes }*.transaction_id.unique().size()
-            logger.info("Amazon dry run complete. Would update ${proposed} transactions (${amazonStats.high_confidence} high, ${amazonStats.medium_confidence} medium confidence)")
-        } else {
-            logger.info("Successfully updated ${amazonStats.updated} Amazon transactions (${amazonStats.high_confidence} high, ${amazonStats.medium_confidence} medium confidence)")
-        }
-        
-        if (amazonService.isLoginRequired()) {
-            def pendingAmazonTransactions = unprocessedTransactions.findAll { transaction ->
-                !transaction.isTransfer() && !transaction.isDeleted() && transaction.amount != null && transaction.amount < 0 &&
-                    matcher.isPotentialAmazonTransaction(transaction) &&
-                    !(transaction.id in (amazonStats.completed ?: [])) &&
-                    !(config.isDryRun() && amazonMatches.any { it.isHighConfidence() && it.ynabTransaction.id == transaction.id })
+        if (config.amazonEnabled) {
+            // Match and process Amazon orders
+            logger.info("Matching transactions with Amazon orders...")
+            def amazonMatches = matcher.findMatches(unprocessedTransactions, amazonOrders) ?: []
+            logger.info("Found ${amazonMatches.size()} potential Amazon matches")
+
+            def amazonStats
+            try { amazonStats = processor.processAmazonTransactions(ynabTransactions,amazonOrders,ynabService,config.isDryRun()) }
+            catch (Exception ignored) { logger.warn('Amazon enrichment stopped safely; continuing independent Walmart processing') }
+            amazonStats = amazonStats ?: [
+                updated: 0,
+                high_confidence: 0,
+                medium_confidence: 0,
+                low_confidence: 0
+            ]
+
+            if (config.isDryRun()) {
+                def preview = amazonStats.preview ?: []
+                def json = new ObjectMapper()
+                logger.info('Amazon dry-run amounts in YNAB milliunits (1000 = 1 currency unit)')
+                preview.each { logger.info('Amazon dry-run preview: {}',json.writeValueAsString(it)) }
+                int proposed = preview.findAll { it.changes }*.transaction_id.unique().size()
+                logger.info("Amazon dry run complete. Would update ${proposed} transactions (${amazonStats.high_confidence} high, ${amazonStats.medium_confidence} medium confidence)")
+            } else {
+                logger.info("Successfully updated ${amazonStats.updated} Amazon transactions (${amazonStats.high_confidence} high, ${amazonStats.medium_confidence} medium confidence)")
             }
-            processor.addAmazonLoginNotices(pendingAmazonTransactions, ynabService, config.isDryRun())
+
+            if (amazonService.isLoginRequired()) {
+                def pendingAmazonTransactions = unprocessedTransactions.findAll { transaction ->
+                    !transaction.isTransfer() && !transaction.isDeleted() && transaction.amount != null && transaction.amount < 0 &&
+                        matcher.isPotentialAmazonTransaction(transaction) &&
+                        !(transaction.id in (amazonStats.completed ?: [])) &&
+                        !(config.isDryRun() && amazonMatches.any { it.isHighConfidence() && it.ynabTransaction.id == transaction.id })
+                }
+                processor.addAmazonLoginNotices(pendingAmazonTransactions, ynabService, config.isDryRun())
+            }
         }
 
         if (config.sheetzEnabled) {

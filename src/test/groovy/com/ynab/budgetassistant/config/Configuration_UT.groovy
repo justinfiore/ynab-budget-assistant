@@ -9,6 +9,34 @@ import spock.lang.TempDir
 class Configuration_UT extends Specification {
     @TempDir File tempDir
 
+    def 'Amazon can be disabled without disabling validation of other retailers'() {
+        given:
+        File file = new File(tempDir, 'disabled.yml')
+        file.text = new org.yaml.snakeyaml.Yaml().dump([schema_version:2,
+            budget:[ynab:[api_key:'fixture-token',budget_id:'budget']],runtime:[:],
+            retailers:[amazon:[enabled:false],walmart:[:],sheetz:[:]]])
+        def config = new Configuration()
+
+        when:
+        config.loadConfiguration(file)
+
+        then:
+        new Configuration().amazonEnabled
+        !config.amazonEnabled
+        config.isValid()
+
+        when:
+        config.walmartEnabled = true
+        then:
+        !config.isValid()
+
+        when:
+        config.walmartEnabled = false
+        config.amazonEnabled = true
+        then:
+        !config.isValid()
+    }
+
     private static void asVersionTwo(File file) {
         Map old = new org.yaml.snakeyaml.Yaml().load(file.text)
         file.text = new org.yaml.snakeyaml.Yaml().dump([schema_version:2, budget:[ynab:old.ynab], runtime:old.app ?: [:],

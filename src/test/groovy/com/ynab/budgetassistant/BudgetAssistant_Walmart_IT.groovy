@@ -9,6 +9,41 @@ import spock.lang.TempDir
 class BudgetAssistant_Walmart_IT extends Specification {
     @TempDir File directory
 
+    def 'disabled Amazon skips fetching processing and login notices while Walmart and Sheetz continue'() {
+        given:
+        def bridge = new File(directory, 'sheetz.sh')
+        bridge.text = '''#!/bin/sh
+cat >/dev/null
+printf '{"orders":[]}'
+'''
+        def config = new Configuration(amazonEnabled:false,walmartEnabled:true,sheetzEnabled:true,
+            sheetzAccounts:['account'],sheetzPythonExecutable:'sh',sheetzBridgeScript:bridge.path,
+            sheetzCredentialsFile:'credentials',sheetzTokenFile:'token')
+        def ynab = Mock(YNABService)
+        def amazon = Mock(AmazonService)
+        def walmart = Mock(WalmartService)
+        def processor = Mock(TransactionProcessor)
+        def matcher = Stub(AmazonTransactionMatcher)
+        def method = BudgetAssistant.getDeclaredMethod('executeWorkflow',YNABService,AmazonService,
+            WalmartService,AmazonTransactionMatcher,TransactionProcessor,Configuration)
+        method.accessible = true
+
+        when:
+        method.invoke(null,ynab,amazon,walmart,matcher,processor,config)
+
+        then:
+        1 * ynab.getTransactions() >> []
+        1 * ynab.getWalmartPlanCurrency() >> 'USD'
+        1 * walmart.getOrders() >> [WalmartFixture.order()]
+        1 * processor.processWalmartMatches(_,ynab,false) >> [updated:0,high_confidence:0,medium_confidence:0]
+        1 * ynab.getPlanCurrency() >> 'USD'
+        1 * ynab.getBudgetAccounts() >> (['account'] as Set)
+        1 * ynab.getTransactions(config.lookBackDays + 6) >> []
+        0 * amazon._
+        0 * processor.processAmazonTransactions(_,_,_,_)
+        0 * processor.addAmazonLoginNotices(_,_,_)
+    }
+
     def 'workflow previews both retailers without legacy completion heuristics hiding Walmart'() {
         given:
         def config = new Configuration(walmartEnabled:true,dryRun:true,walmartJournalFile:new File(directory,'journal.json').path)

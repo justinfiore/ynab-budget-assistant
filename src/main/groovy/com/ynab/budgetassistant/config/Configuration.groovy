@@ -25,6 +25,7 @@ class Configuration {
     String amazonEmailPassword
     String amazonForwardFromAddress
     String amazonCsvFilePath
+    boolean amazonEnabled = true
     String amazonOrderFetcher = AMAZON_FETCHER_EMAIL
     String amazonEnrichment = 'memo_only'
     String amazonJournalFile = 'amazon-journal.json'
@@ -102,6 +103,7 @@ class Configuration {
             this.ynabBaseUrl = config.budget.ynab.base_url ?: this.ynabBaseUrl
             
             // Amazon Configuration
+            this.amazonEnabled = config.retailers.amazon?.enabled != null ? config.retailers.amazon.enabled : this.amazonEnabled
             this.amazonEmail = config.retailers.amazon?.email
             this.amazonEmailPassword = config.retailers.amazon?.email_password
             this.amazonForwardFromAddress = config.retailers.amazon?.forward_from_address
@@ -206,32 +208,34 @@ class Configuration {
             return false
         }
         
-        if (![AMAZON_FETCHER_EMAIL, AMAZON_FETCHER_PYTHON].contains(amazonOrderFetcher)) {
-            return invalidAmazon("Invalid amazon.order_fetcher: ${amazonOrderFetcher}. Must be '${AMAZON_FETCHER_EMAIL}' or '${AMAZON_FETCHER_PYTHON}'")
-        }
+        if (amazonEnabled) {
+            if (![AMAZON_FETCHER_EMAIL, AMAZON_FETCHER_PYTHON].contains(amazonOrderFetcher)) {
+                return invalidAmazon("Invalid amazon.order_fetcher: ${amazonOrderFetcher}. Must be '${AMAZON_FETCHER_EMAIL}' or '${AMAZON_FETCHER_PYTHON}'")
+            }
 
-        // Check if either the selected automatic source or CSV file path is configured.
-        boolean hasEmailConfig = amazonEmail && amazonEmailPassword
-        boolean hasCsvConfig = amazonCsvFilePath
-        boolean hasPythonConfig = amazonPythonExecutable && amazonPythonBridgeScript && amazonPythonConfigPath &&
-            amazonPythonTimeoutSeconds > 0 && amazonPythonMaxOutputBytes > 0
+            // Check if either the selected automatic source or CSV file path is configured.
+            boolean hasEmailConfig = amazonEmail && amazonEmailPassword
+            boolean hasCsvConfig = amazonCsvFilePath
+            boolean hasPythonConfig = amazonPythonExecutable && amazonPythonBridgeScript && amazonPythonConfigPath &&
+                amazonPythonTimeoutSeconds > 0 && amazonPythonMaxOutputBytes > 0
 
-        if (!(amazonEnrichment in ['memo_only','item_categories'])) return invalidAmazon('amazon.enrichment must be memo_only or item_categories')
-        if (amazonEnrichment == 'item_categories' && !amazonCategorization.categories) return invalidAmazon('Amazon item_categories requires its own category shortlist, without a default')
-        if (amazonOrderFetcher != AMAZON_FETCHER_PYTHON && isAmazonTransactionEvidenceEnabled() && !hasPythonConfig) return invalidAmazon('Amazon transaction evidence requires Python runtime/session settings')
-        if (amazonRefundEmailEvidenceEnabled && !hasEmailConfig) return invalidAmazon('Supplemental refund email requires explicit IMAP credentials')
-        if (amazonPaymentAccounts.any { k,v -> !(k ==~ /python:[a-z0-9 -]+:[0-9]{4}/) || !(v ==~ /[A-Za-z0-9_-]{1,100}/) }) return invalidAmazon('Invalid confirmed Amazon payment identity/account mapping')
+            if (!(amazonEnrichment in ['memo_only','item_categories'])) return invalidAmazon('amazon.enrichment must be memo_only or item_categories')
+            if (amazonEnrichment == 'item_categories' && !amazonCategorization.categories) return invalidAmazon('Amazon item_categories requires its own category shortlist, without a default')
+            if (amazonOrderFetcher != AMAZON_FETCHER_PYTHON && isAmazonTransactionEvidenceEnabled() && !hasPythonConfig) return invalidAmazon('Amazon transaction evidence requires Python runtime/session settings')
+            if (amazonRefundEmailEvidenceEnabled && !hasEmailConfig) return invalidAmazon('Supplemental refund email requires explicit IMAP credentials')
+            if (amazonPaymentAccounts.any { k,v -> !(k ==~ /python:[a-z0-9 -]+:[0-9]{4}/) || !(v ==~ /[A-Za-z0-9_-]{1,100}/) }) return invalidAmazon('Invalid confirmed Amazon payment identity/account mapping')
 
-        if (amazonOrderFetcher == AMAZON_FETCHER_PYTHON && !hasPythonConfig) {
-            if (!amazonPythonExecutable) return invalidAmazon('amazon.python.executable is required for Python fetching')
-            if (!amazonPythonBridgeScript) return invalidAmazon('amazon.python.bridge_script is required for Python fetching')
-            if (!amazonPythonConfigPath) return invalidAmazon('amazon.python.config_path is required for Python fetching')
-            if (amazonPythonTimeoutSeconds <= 0) return invalidAmazon('amazon.python.timeout_seconds must be positive')
-            return invalidAmazon('amazon.python.max_output_bytes must be positive')
-        }
-        
-        if (amazonOrderFetcher == AMAZON_FETCHER_EMAIL && !hasEmailConfig && !hasCsvConfig) {
-            return invalidAmazon("Neither Amazon email credentials nor CSV file path are configured")
+            if (amazonOrderFetcher == AMAZON_FETCHER_PYTHON && !hasPythonConfig) {
+                if (!amazonPythonExecutable) return invalidAmazon('amazon.python.executable is required for Python fetching')
+                if (!amazonPythonBridgeScript) return invalidAmazon('amazon.python.bridge_script is required for Python fetching')
+                if (!amazonPythonConfigPath) return invalidAmazon('amazon.python.config_path is required for Python fetching')
+                if (amazonPythonTimeoutSeconds <= 0) return invalidAmazon('amazon.python.timeout_seconds must be positive')
+                return invalidAmazon('amazon.python.max_output_bytes must be positive')
+            }
+
+            if (amazonOrderFetcher == AMAZON_FETCHER_EMAIL && !hasEmailConfig && !hasCsvConfig) {
+                return invalidAmazon("Neither Amazon email credentials nor CSV file path are configured")
+            }
         }
         
         if (walmartEnabled) {

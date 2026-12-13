@@ -33,6 +33,7 @@ class BudgetAssistant_UT extends Specification {
         mockConfig = Stub(Configuration) {
             isValid() >> true
             isDryRun() >> false
+            amazonEnabled >> true
             walmartEnabled >> false
         }
         mockYnabService = Mock(YNABService)
@@ -106,6 +107,7 @@ class BudgetAssistant_UT extends Specification {
         def dryConfig = Stub(Configuration) {
             isValid() >> true
             isDryRun() >> true
+            amazonEnabled >> true
             walmartEnabled >> false
         }
         mockYnabService.getTransactions() >> ynabTransactions
