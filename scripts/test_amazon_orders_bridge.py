@@ -704,7 +704,8 @@ class BridgeTests(unittest.TestCase):
         def page(records, more=False, key=None):
             state = {"visibleTransactionResponse": {"transactionList": records}, "hasMore": more, "lastEvaluatedPageKey": key}
             payload = {"props": {"pageProps": {"state": {"transactionResponseState": state}, "token": "fixture", "request": {"locale": "en_US"}}}}
-            return types.SimpleNamespace(parsed=BeautifulSoup('<script id="__NEXT_DATA__">' + json.dumps(payload) + '</script>', "html.parser"))
+            return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                         parsed=BeautifulSoup('<script id="__NEXT_DATA__">' + json.dumps(payload) + '</script>', "html.parser"))
 
         session = types.SimpleNamespace(config=config, check_response=lambda *args, **kwargs: None)
         calls = []
@@ -740,7 +741,8 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(records[current]["financial_evidence"]["payments_complete"])
         self.assertTrue(all(e["competition_only"] for number in (old, edge) for e in records[number]["payment_events"]))
 
-        empty_form = types.SimpleNamespace(parsed=BeautifulSoup('<form><input name="ppw-widgetState"></form>', "html.parser"))
+        empty_form = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                           parsed=BeautifulSoup('<form><input name="ppw-widgetState"></form>', "html.parser"))
         session.post = lambda *args, **kwargs: empty_form
         with self.assertRaises(ValueError):
             bridge.payment_history(session, 30)
@@ -798,7 +800,8 @@ class BridgeTests(unittest.TestCase):
             payload = {"props": {"pageProps": {"token": "fixture", "request": {"locale": "en_US"},
                        "state": {"transactionResponseState": {"visibleTransactionResponse": {"transactionList": records},
                                  "hasMore": True, "lastEvaluatedPageKey": "cursor-0"}}}}}
-            return types.SimpleNamespace(parsed=BeautifulSoup('<script id="__NEXT_DATA__">' + json.dumps(payload) + '</script>', "html.parser"))
+            return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                         parsed=BeautifulSoup('<script id="__NEXT_DATA__">' + json.dumps(payload) + '</script>', "html.parser"))
 
         session = types.SimpleNamespace(config=config, post=post, check_response=lambda *args, **kwargs: None)
         events = bridge.payment_history(session, 30)
@@ -845,7 +848,8 @@ class BridgeTests(unittest.TestCase):
             <div>{row}</div></form>'''
 
         def response(markup):
-            return types.SimpleNamespace(parsed=BeautifulSoup(markup, "html.parser"))
+            return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                         parsed=BeautifulSoup(markup, "html.parser"))
 
         session = types.SimpleNamespace(config=config, check_response=lambda *args, **kwargs: None)
         calls = []
@@ -878,7 +882,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(calls[1], calls[2])
         calls.clear()
         pages[:] = [error_page, error_page]
-        with self.assertRaises(AmazonOrdersError):
+        with self.assertRaises(bridge.TransactionLoadFailure):
             bridge.payment_history(session, 30, number)
         self.assertEqual(2, len(calls))
         calls.clear()
@@ -888,7 +892,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(2, len(calls))
         calls.clear()
         pages[:] = [error_page, html.replace('</form>', '<input type="submit" name="ppw-widgetEvent:DefaultNextPageNavigationEvent" value="Next"></form>'), error_page]
-        with self.assertRaises(AmazonOrdersError):
+        with self.assertRaises(bridge.TransactionLoadFailure):
             bridge.payment_history(session, 30, number)
         self.assertEqual(3, len(calls))
         calls.clear()
@@ -927,6 +931,80 @@ class BridgeTests(unittest.TestCase):
                 session.post = lambda *args, **kwargs: response(markup)
                 with self.assertRaises((ValueError, AmazonOrdersEntityError)):
                     bridge.payment_history(session, 30, number)
+
+    @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
+    def test_transaction_load_failure_exits_without_partial_orders_for_either_history(self):
+        from amazonorders.conf import AmazonOrdersConfig
+        from bs4 import BeautifulSoup
+
+        config = AmazonOrdersConfig(data={"domain": "amazon.com"})
+        number = "113-8849250-2919462"
+        alert = '''<div class="a-alert-container"><h4 class="a-alert-heading">Oops.\n Something went wrong.</h4>
+            <div class="a-alert-content">We encountered an error.\n Please refresh your page.</div></div>'''
+        empty = '<script id="__NEXT_DATA__">' + json.dumps({"props": {"pageProps": {"state": {
+            "transactionResponseState": {"visibleTransactionResponse": {"transactionList": []}, "hasMore": False}}}}}) + '</script>'
+        real_history = bridge.payment_history
+        for failing_history in (None, number):
+            with self.subTest(failing_history=failing_history):
+                calls = []
+                def post(url, **kwargs):
+                    calls.append((url, kwargs))
+                    markup = alert if (failing_history is None or "transactionTag=" in url) else empty
+                    return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                                 parsed=BeautifulSoup(markup, "html.parser"))
+                fixture_session = types.SimpleNamespace(config=config, post=post, check_response=lambda *args, **kwargs: None)
+                with patch("requests.adapters.HTTPAdapter.send", side_effect=AssertionError("Live HTTP forbidden")) as network, \
+                        patch.object(bridge, "payment_history", side_effect=lambda ignored, days, order_id=None:
+                                     real_history(fixture_session, days, order_id)):
+                    today = dt.date.today()
+                    code, output, errors, _ = self.run_bridge(
+                        {today.year: [Order(number, today, 65), Order("114-1111111-2222222", today, 10)]},
+                        ["--transaction-evidence"])
+                self.assertEqual(4, code)
+                self.assertNotEqual(bridge.LOGIN_REQUIRED_EXIT_CODE, code)
+                self.assertEqual("", output)
+                self.assertEqual("Amazon transaction_load_failure; transactions did not load after one refresh\n", errors)
+                self.assertEqual([number, "114-1111111-2222222"], self.details)  # Orders existed, but none were emitted.
+                failed_url = config.constants.TRANSACTION_HISTORY_URL + ("?transactionTag=" + number if failing_history else "")
+                expected_urls = ([config.constants.TRANSACTION_HISTORY_URL] if failing_history else []) + [failed_url] * 2
+                self.assertEqual(expected_urls, [url for url, _ in calls])
+                self.assertEqual(calls[-2], calls[-1])
+                network.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
+    def test_transaction_load_classifier_requires_exact_200_alert_without_form_or_json(self):
+        from amazonorders.conf import AmazonOrdersConfig
+        from amazonorders.exception import AmazonOrdersError
+        from bs4 import BeautifulSoup
+
+        config = AmazonOrdersConfig(data={"domain": "amazon.com"})
+        alert = '''<div class="a-alert-container"><h4 class="a-alert-heading">Oops. Something went wrong.</h4>
+            <div class="a-alert-content">We encountered an error. Please refresh your page.</div></div>'''
+        empty = '<script id="__NEXT_DATA__">' + json.dumps({"props": {"pageProps": {"state": {
+            "transactionResponseState": {"visibleTransactionResponse": {"transactionList": []}, "hasMore": False}}}}}) + '</script>'
+        for markup, status, expected_error in (
+                (alert, 503, AmazonOrdersError),
+                (alert, 201, AmazonOrdersError),
+                (alert.replace('Oops.', 'Sorry.'), 200, AmazonOrdersError),
+                (alert.replace('Please refresh your page.', 'Unknown response.'), 200, AmazonOrdersError),
+                (alert.replace('a-alert-content', 'other-content'), 200, AmazonOrdersError),
+                (alert + '<form><input name="ppw-widgetState"></form>', 200, ValueError),
+                (alert + '<script id="__NEXT_DATA__">{}</script>', 200, KeyError),
+                (alert + empty, 200, None),
+                (empty, 200, None)):
+            with self.subTest(markup=markup, status=status):
+                fixture = types.SimpleNamespace(response=types.SimpleNamespace(status_code=status),
+                                                parsed=BeautifulSoup(markup, "html.parser"))
+                session = types.SimpleNamespace(config=config, post=MagicMock(return_value=fixture),
+                                                check_response=lambda *args, **kwargs: None)
+                with patch("requests.adapters.HTTPAdapter.send", side_effect=AssertionError("Live HTTP forbidden")) as network:
+                    if expected_error:
+                        with self.assertRaises(expected_error):
+                            bridge.payment_history(session, 30)
+                    else:
+                        self.assertEqual([], bridge.payment_history(session, 30))
+                session.post.assert_called_once_with(config.constants.TRANSACTION_HISTORY_URL, data=None)
+                network.assert_not_called()
 
     def test_recent_credit_fetches_old_original_without_purchase_lookback_or_guessed_refund_items(self):
         event = {"key": "credit", "order_id": "113-8849250-2919462", "signed_cents": 6500,

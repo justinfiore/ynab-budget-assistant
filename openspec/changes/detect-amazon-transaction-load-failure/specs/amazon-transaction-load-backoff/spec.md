@@ -90,7 +90,7 @@ On the first enabled run at or after cooldown expiry, the importer SHALL resume 
 - **THEN** the cooldown is extended, that run's Amazon results are discarded, Amazon enrichment does not run, and Walmart and Sheetz still run
 
 ### Requirement: Observable cooldown and recovery
-Each run SHALL log whether an Amazon transaction-load cooldown is active, when it expires, and whether the resumed fetch recovered or failed. The log SHALL name the failure class without including response bodies, cookies, account identifiers or order contents. Dry-run mode SHALL report the decision and SHALL NOT contact Amazon or change the persisted cooldown.
+Each run SHALL log whether an Amazon transaction-load cooldown is active, when it expires, and whether the resumed fetch recovered or failed. The log SHALL name the failure class without including response bodies, cookies, account identifiers or order contents.
 
 #### Scenario: A run skips Amazon because of cooldown
 - **WHEN** a process starts during an active transaction-load cooldown
@@ -100,6 +100,13 @@ Each run SHALL log whether an Amazon transaction-load cooldown is active, when i
 - **WHEN** the normal fetch after expiry loads transactions successfully
 - **THEN** the log states that the Amazon transactions load recovered and that cooldown is cleared
 
+### Requirement: Dry-run honors cooldown without changing it
+Dry-run mode SHALL report the cooldown decision and SHALL NOT create, extend, or clear the sidecar, regardless of fetch outcome. During an active cooldown it SHALL NOT contact Amazon or show Amazon transaction previews. With no active cooldown, including after expiry, it SHALL fetch and preview Amazon normally.
+
 #### Scenario: Dry run finds an active cooldown
 - **WHEN** a dry run starts during an active cooldown
-- **THEN** it reports the skip and expiry and leaves the persisted cooldown unchanged
+- **THEN** it skips Amazon contact and transaction previews, reports the skip and expiry, and leaves the persisted cooldown unchanged
+
+#### Scenario: Dry run has no active cooldown
+- **WHEN** a dry run starts with no cooldown record or at or after cooldown expiry
+- **THEN** it fetches and previews Amazon normally and does not create, extend, or clear the sidecar, including on a successful fetch or transaction-load failure

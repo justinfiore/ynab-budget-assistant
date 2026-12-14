@@ -29,6 +29,7 @@ class Configuration {
     String amazonOrderFetcher = AMAZON_FETCHER_EMAIL
     String amazonEnrichment = 'memo_only'
     String amazonJournalFile = 'amazon-journal.json'
+    int amazonTransactionLoadBackoffMaxHours = 48
     Map amazonCategorization = [categories:[]]
     String amazonFingerprintCredentialsFile
     Map<String,String> amazonPaymentAccounts = [:]
@@ -111,6 +112,7 @@ class Configuration {
             this.amazonOrderFetcher = config.retailers.amazon?.order_fetcher ?: this.amazonOrderFetcher
             this.amazonEnrichment = config.retailers.amazon?.enrichment ?: this.amazonEnrichment
             this.amazonJournalFile = resolvePath(config.retailers.amazon?.journal_file) ?: this.amazonJournalFile
+            this.amazonTransactionLoadBackoffMaxHours = config.retailers.amazon?.transaction_load_backoff?.max_hours ?: 48
             this.amazonCategorization = config.retailers.amazon?.categorization ?: this.amazonCategorization
             this.amazonPaymentAccounts = config.retailers.amazon?.payment_accounts ?: [:]
             def transactionEvidence = config.retailers.amazon?.transaction_evidence?.enabled

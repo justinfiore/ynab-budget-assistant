@@ -50,6 +50,8 @@ Do not add this document to the enrichment journal. `ProtectedJournal.read` reje
 
 A missing sidecar means no backoff. An unreadable, unsafe, or unsupported sidecar fails closed for Amazon only: skip Amazon, log that the cooldown record is unsafe, and still run Walmart and Sheetz. Do not delete or rewrite the operator's file automatically.
 
+An owner-only lock file beside the sidecar serializes the fresh sidecar read, gate decision, retrieval and outcome update. A contending run skips Amazon without waiting, while other retailers continue. Re-read under the lock so an older successful run cannot delete a cooldown written by another run. Dry runs may acquire the retrieval lock but never change the cooldown sidecar.
+
 Alternative considered: set `retailers.amazon.enabled: false` and have the operator set it back. That is the current manual cooldown. It requires editing the protected config, does not grow, and does not clear itself after a successful load. It remains the operator override and is not written by the importer.
 
 Alternative considered: in-memory or process-local state. Hourly restarts would discard it, which is the bug.
@@ -62,7 +64,7 @@ The first step matches the hourly restart interval, so a failure cannot be retri
 
 A successful resumed fetch that requested transaction history sets consecutive failures to zero and removes the sidecar, or writes an inactive record. The next failure starts again at 1 hour. A resumed fetch that hits the same load failure increments the count and writes a new expiry from that fetch's start, not from the old expiry. A successful orders-only fetch, with transaction evidence disabled, does not clear the sidecar: it never asked the page whose failure started the cooldown. The Nextcloud deployment enables transaction evidence by using Python mode, so its resumed fetch does request that page.
 
-Dry-run reads the sidecar and logs the decision. It does not create, extend, or clear it, and it does not contact Amazon.
+Dry-run reads the sidecar and logs the decision. During an active cooldown it does not contact Amazon or show Amazon transaction previews, and it logs the expiry. With no active cooldown, including after expiry, it fetches and previews Amazon normally. It never creates, extends, or clears the sidecar, whether the fetch succeeds or encounters a transaction-load failure.
 
 ### Resume the normal fetch; do not probe
 

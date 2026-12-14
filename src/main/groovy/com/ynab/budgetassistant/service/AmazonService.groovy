@@ -15,15 +15,31 @@ class AmazonService {
     
     private final Configuration config
     private final AmazonOrderFetcher orderFetcher
+    private final AmazonLoadCooldown cooldown
+    boolean enrichmentBlocked
     
     AmazonService(Configuration config) {
-        this.config = config
-        this.orderFetcher = selectOrderFetcher(config)
+        this(config, selectOrderFetcher(config))
     }
 
-    AmazonService(Configuration config, AmazonOrderFetcher orderFetcher) {
+    AmazonService(Configuration config, AmazonOrderFetcher orderFetcher, AmazonLoadCooldown cooldown = new AmazonLoadCooldown(config)) {
         this.config = config
         this.orderFetcher = orderFetcher
+        this.cooldown = cooldown
+    }
+
+    boolean shouldSkipAmazon() {
+        enrichmentBlocked = !config.amazonEnabled || cooldown.shouldSkip()
+        enrichmentBlocked
+    }
+
+    private void recordLoadResult(PythonAmazonOrderFetcher fetcher) {
+        if (fetcher.transactionLoadFailure) {
+            enrichmentBlocked = true
+            cooldown.failed()
+        } else if (fetcher.successfulEnvelope && config.isAmazonTransactionEvidenceEnabled()) {
+            cooldown.recovered()
+        }
     }
     
     /**
@@ -32,6 +48,17 @@ class AmazonService {
      * Note: Email fetching now includes Subscribe & Save emails automatically
      */
     List<AmazonOrder> getOrders() {
+        if (shouldSkipAmazon()) return []
+        enrichmentBlocked = true
+        List<AmazonOrder> orders = []
+        cooldown.locked {
+            enrichmentBlocked = false
+            orders = fetchOrders()
+        }
+        orders
+    }
+
+    private List<AmazonOrder> fetchOrders() {
         List<AmazonOrder> allOrders = []
         
         // Check if CSV file path is configured
@@ -46,6 +73,8 @@ class AmazonService {
         if (orderFetcher) {
             logger.info("Attempting to fetch Amazon orders using ${orderFetcher.class.simpleName}...")
             List<AmazonOrder> fetchedOrders = orderFetcher.fetchOrders()
+            if (orderFetcher instanceof PythonAmazonOrderFetcher) recordLoadResult(orderFetcher)
+            if (enrichmentBlocked) return []
             
             if (fetchedOrders) {
                 logger.info("Successfully fetched ${fetchedOrders.size()} orders using ${orderFetcher.class.simpleName}")
@@ -64,7 +93,10 @@ class AmazonService {
 
         if (config.isAmazonTransactionEvidenceEnabled() && !(orderFetcher instanceof PythonAmazonOrderFetcher)) {
             try {
-                List<AmazonOrder> evidence = new PythonAmazonOrderFetcher(config).fetchOrders()
+                def evidenceFetcher = new PythonAmazonOrderFetcher(config)
+                List<AmazonOrder> evidence = evidenceFetcher.fetchOrders()
+                recordLoadResult(evidenceFetcher)
+                if (enrichmentBlocked) return []
                 // Keep the selected purchase source; payment events/details are supplemental evidence.
                 evidence.each { extra ->
                     def originals = allOrders.findAll { !it.isReturn && it.orderId == extra.orderId }
@@ -73,6 +105,7 @@ class AmazonService {
                 }
             } catch (Exception ignored) { logger.warn('Supplemental Amazon payment evidence unavailable; category writes require independent association') }
         }
+        if (enrichmentBlocked) return []
         if (config.amazonRefundEmailEvidenceEnabled && !(orderFetcher instanceof EmailAmazonOrderFetcher)) {
             try { allOrders.addAll(new EmailAmazonOrderFetcher(config).fetchOrders().findAll { it.isReturn }) }
             catch (Exception ignored) { logger.warn('Supplemental refund email unavailable; no inferred refund item amounts') }

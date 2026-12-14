@@ -28,10 +28,7 @@ class AmazonService_UT extends Specification {
     
     def "getOrders should throw exception when neither email nor CSV is configured"() {
         given: "no email or CSV configuration"
-        def amazonService = new AmazonService(mockConfig)
-        mockConfig.getAmazonEmail() >> null
-        mockConfig.getAmazonEmailPassword() >> null
-        mockConfig.getAmazonCsvFilePath() >> null
+        def amazonService = new AmazonService(new Configuration(amazonJournalFile:new File(tempFolder, 'journal.json').path))
         
         when: "getOrders is called"
         amazonService.getOrders()

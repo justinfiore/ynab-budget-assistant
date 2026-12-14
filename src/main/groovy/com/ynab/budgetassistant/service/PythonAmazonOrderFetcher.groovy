@@ -17,6 +17,8 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
     private final Configuration config
     private final ProcessRunner processRunner
     private boolean loginRequired
+    boolean transactionLoadFailure
+    boolean successfulEnvelope
 
     boolean isLoginRequired() { loginRequired }
 
@@ -28,6 +30,8 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
     @Override
     List<AmazonOrder> fetchOrders() {
         loginRequired = false
+        transactionLoadFailure = false
+        successfulEnvelope = false
         List<String> command = [config.amazonPythonExecutable, '-I', config.amazonPythonBridgeScript,
                                 '--config-path', config.amazonPythonConfigPath,
                                 '--look-back-days', String.valueOf(config.lookBackDays)]
@@ -35,6 +39,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
         if (config.isAmazonTransactionEvidenceEnabled()) command.add('--transaction-evidence')
         ProcessResult result = processRunner.run(command, Duration.ofSeconds(config.amazonPythonTimeoutSeconds), config.amazonPythonMaxOutputBytes)
         if (!result.success) {
+            transactionLoadFailure = result.status == ProcessResult.Status.NON_ZERO_EXIT && result.exitCode == 4
             loginRequired = result.status == ProcessResult.Status.NON_ZERO_EXIT && result.exitCode == 3
             if (loginRequired) logger.warn('Amazon login required; run the configured bridge with --login and --config-path')
             else logger.warn("Python Amazon fetch failed (${result.status}, exit ${result.exitCode}); check runtime configuration and Amazon availability")
@@ -58,6 +63,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                     else orders[order.orderId] = order
                 }
             }
+            successfulEnvelope = true
             return new ArrayList<>(orders.values())
         } catch (Exception e) {
             logger.error('Unable to parse Python Amazon bridge output; expected a schema-v1 orders envelope')

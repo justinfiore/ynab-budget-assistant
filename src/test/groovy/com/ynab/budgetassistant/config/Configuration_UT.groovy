@@ -9,6 +9,44 @@ import spock.lang.TempDir
 class Configuration_UT extends Specification {
     @TempDir File tempDir
 
+    def 'transaction load cap defaults to 48 without changing schema version two'() {
+        given:
+        File file = new File(tempDir, 'backoff.yml')
+        file.text = new org.yaml.snakeyaml.Yaml().dump([schema_version:2,
+            budget:[ynab:[api_key:'fixture-secret',budget_id:'budget']],runtime:[:],
+            retailers:[amazon:settings,walmart:[:],sheetz:[:]]])
+        def config = new Configuration()
+
+        when:
+        config.loadConfiguration(file)
+
+        then:
+        config.amazonTransactionLoadBackoffMaxHours == expected
+        ConfigSchema.load(file).schema_version == 2
+
+        where:
+        settings                                      | expected
+        [:]                                           | 48
+        [transaction_load_backoff:[max_hours:3]]       | 3
+    }
+
+    def 'transaction load cap rejects invalid hours with a secret-safe key name'() {
+        given:
+        Map input = [schema_version:2, budget:[ynab:[api_key:'fixture-secret',budget_id:'budget']],runtime:[:],
+            retailers:[amazon:[transaction_load_backoff:[max_hours:value]],walmart:[:],sheetz:[:]]]
+
+        when:
+        ConfigSchema.validate(input, 'fixture.yml')
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains('retailers.amazon.transaction_load_backoff.max_hours')
+        !error.message.contains('fixture-secret')
+
+        where:
+        value << [0, -1, 1.5G, '3', true]
+    }
+
     def 'Amazon can be disabled without disabling validation of other retailers'() {
         given:
         File file = new File(tempDir, 'disabled.yml')

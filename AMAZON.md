@@ -5,6 +5,45 @@ and login notices while Walmart and Sheetz continue with their own settings.
 Amazon is enabled by default. Keep the Amazon configuration, session and journal
 in place so it can be resumed by setting `enabled: true` after a cooldown.
 
+## Automatic transaction-load cooldown
+
+If an existing transactions request returns HTTP 200 with the exact alerts
+"Oops. Something went wrong." and "We encountered an error. Please refresh your page."
+and no transaction form or JSON, the bridge repeats the request once. If that
+page persists, it exits with `transaction_load_failure` (code 4), discards that
+run's Amazon results, and pauses Amazon only. This is distinct from login-required
+(code 3), an empty qualified ledger, and other retrieval errors. It does not
+confirm account throttling and adds no Wallet request or recovery probe.
+
+The automatic schedule is 1, 2, 4, 8, 16, 32, then 48 hours. Optional
+`retailers.amazon.transaction_load_backoff.max_hours` sets a positive whole-hour
+cap; omission defaults to 48. Schema version remains 2. An owner-only atomic
+sidecar at `<journal_file>.load-cooldown` stores the consecutive count and UTC
+start/expiry separately from enrichment intent, so hourly process restarts honor
+the pause. An unsafe or unsupported sidecar pauses Amazon without rewriting it.
+An owner-only `<journal_file>.load-cooldown.lock` serializes Amazon retrieval and
+its cooldown update; an overlapping run skips Amazon while other retailers continue.
+Logs report the failure class, count, expiry and resumed-fetch outcome without
+page bodies or account details.
+
+During cooldown, Amazon login, orders, CSV, transaction evidence, refund email,
+enrichment and login notices are skipped. Walmart and Sheetz follow their own
+settings. At expiry the normal fetch resumes once: a successful schema-v1
+envelope from a fetch that requested transaction history clears the sidecar,
+including a qualified empty ledger. An orders-only fetch does not clear it.
+The same failure doubles the next wait from that fetch's start up to the cap.
+Dry-run obeys an active cooldown: it skips Amazon contact and previews and logs
+the expiry. With no active cooldown, including after expiry, dry-run fetches and
+previews Amazon normally. It never creates, extends or clears the sidecar,
+whether the fetch succeeds or encounters a transaction-load failure.
+
+This timer never changes `retailers.amazon.enabled`. The operator's manual
+`enabled: false` pause remains authoritative, including the protected Nextcloud
+cooldown through **2026-12-15 13:40:14 UTC**. Do not re-enable Amazon before that
+boundary and a manual browser test. Remove a sidecar by hand only after a manual
+browser test confirms recovery. Fixture tests do not perform that test or contact
+Amazon. Keeping memo-only enrichment from a failed ledger is outside this change.
+
 Amazon defaults to `retailers.amazon.enrichment: memo_only`. This updates summaries and
 links, not categories. The optional `item_categories` mode writes categories or
 item splits into the **live budget**, affecting available balances immediately
