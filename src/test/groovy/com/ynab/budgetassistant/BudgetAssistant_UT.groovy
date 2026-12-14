@@ -20,6 +20,79 @@ import spock.lang.Specification
  */
 class BudgetAssistant_UT extends Specification {
 
+    @spock.lang.TempDir File cooldownDirectory
+
+    def 'Amazon cooldown, resumed failure and recovery leave Walmart and Sheetz running independently'() {
+        given:
+        def config = new Configuration(amazonJournalFile:new File(cooldownDirectory, 'amazon.json').path,
+            amazonOrderFetcher:'python', amazonPythonExecutable:'fixture', amazonPythonBridgeScript:'fixture',
+            amazonPythonConfigPath:'fixture', walmartEnabled:true, sheetzEnabled:true, sheetzAccounts:['account'])
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-12-14T12:00:00Z'), java.time.ZoneOffset.UTC)
+        def cooldown = new com.ynab.budgetassistant.service.AmazonLoadCooldown(config, clock)
+        cooldown.failed()
+        byte[] before = java.nio.file.Files.readAllBytes(cooldown.path)
+        config.dryRun = dry
+        def resumedClock = java.time.Clock.offset(clock, java.time.Duration.ofHours(active ? 0 : 1))
+        def runner = Mock(com.ynab.budgetassistant.service.ProcessRunner)
+        def amazon = new AmazonService(config, new com.ynab.budgetassistant.service.PythonAmazonOrderFetcher(config, runner),
+            new com.ynab.budgetassistant.service.AmazonLoadCooldown(config, resumedClock))
+        String payload = new ObjectMapper().writeValueAsString([schema_version:1, orders: size ?
+            [[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10,items:[]]] : []])
+        def walmartOrders = [new com.ynab.budgetassistant.model.WalmartOrder(orderId:'fixture')]
+        GroovyMock(com.ynab.budgetassistant.service.SheetzSource, global:true)
+        mockYnabService.getWalmartPlanCurrency() >> 'USD'
+        mockYnabService.getPlanCurrency() >> 'USD'
+        mockYnabService.getBudgetAccounts() >> (['account'] as Set)
+        def preview = [[transaction_id:'fixture-preview', changes:[memo:'Fixture summary']]]
+        def log = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)
+        def appender = new ListAppender()
+        appender.start()
+        log.addAppender(appender)
+
+        when:
+        def method = BudgetAssistant.class.getDeclaredMethod('executeWorkflow', YNABService, AmazonService,
+            WalmartService, AmazonTransactionMatcher, TransactionProcessor, Configuration)
+        method.accessible = true
+        method.invoke(null, mockYnabService, amazon, mockWalmartService, mockMatcher, mockProcessor, config)
+
+        then:
+        (active ? 0 : 1) * runner.run(_, _, _) >> new com.ynab.budgetassistant.service.ProcessResult(
+            code == 4 ? com.ynab.budgetassistant.service.ProcessResult.Status.NON_ZERO_EXIT :
+                com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, code, payload, '')
+        1 * mockWalmartService.getOrders() >> walmartOrders
+        1 * mockMatcher.findWalmartMatches(_, walmartOrders, _) >> []
+        1 * mockProcessor.processWalmartMatches(_, mockYnabService, dry)
+        1 * com.ynab.budgetassistant.service.SheetzSource.fetch(config) >> [orders:[], incomplete:false]
+        1 * mockYnabService.getTransactions(config.lookBackDays + 6) >> []
+        (blocked ? 0 : 1) * mockMatcher.findMatches(_, { it.size() == size }) >> []
+        (blocked ? 0 : 1) * mockProcessor.processAmazonTransactions(_, { it.size() == size }, mockYnabService, dry) >>
+            [updated:0, high_confidence:0, medium_confidence:0, preview:preview]
+        0 * mockProcessor.addAmazonLoginNotices(_, _, _)
+        amazon.enrichmentBlocked == blocked
+        java.nio.file.Files.exists(cooldown.path) == (blocked || dry)
+        !dry || Arrays.equals(before, java.nio.file.Files.readAllBytes(cooldown.path))
+        def messages = appender.list*.formattedMessage
+        messages.findAll { it.startsWith('Amazon dry-run preview: ') }.collect {
+            new ObjectMapper().readValue(it.substring('Amazon dry-run preview: '.length()), Map)
+        } == (dry && !blocked ? preview : [])
+        !active || messages.any { it.contains('transaction_load_failure active') && it.contains('2026-12-14T13:00:00Z') }
+
+        cleanup:
+        log.detachAppender(appender)
+        appender.stop()
+
+        where:
+        active | code | size | blocked | dry
+        true   | 4    | 0    | true    | false
+        false  | 4    | 0    | true    | false
+        false  | 0    | 1    | false   | false
+        false  | 0    | 0    | false   | false
+        true   | 4    | 0    | true    | true
+        false  | 4    | 0    | true    | true
+        false  | 0    | 1    | false   | true
+        false  | 0    | 0    | false   | true
+    }
+
     // Mocked dependencies
     Configuration mockConfig
     YNABService mockYnabService

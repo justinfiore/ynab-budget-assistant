@@ -16,12 +16,17 @@ from urllib.parse import parse_qs, urlsplit
 
 SCHEMA_VERSION = 1
 LOGIN_REQUIRED_EXIT_CODE = 3
+TRANSACTION_LOAD_FAILURE_EXIT_CODE = 4
 ADJUSTMENTS = {
     "shipping_total": "shipping", "free_shipping": "discount",
     "promotion_applied": "discount", "coupon_savings": "discount",
     "subscription_discount": "discount", "multibuy_discount": "discount",
     "amazon_discount": "discount", "estimated_tax": "tax", "gift_wrap": "fee",
 }
+
+
+class TransactionLoadFailure(Exception):
+    """The transactions refresh-required page persisted after one refresh."""
 
 
 def cents(raw):
@@ -152,22 +157,35 @@ def payment_history(session, days, order_id=None):
         qualified = True
         refreshed = False
 
+        def _is_load_failure(self, response):
+            from amazonauth.util import select_one
+
+            selectors = self.config.selectors
+            if (response.response.status_code != 200 or
+                    select_one(response.parsed, selectors.TRANSACTION_HISTORY_FORM_SELECTOR) is not None or
+                    select_one(response.parsed, selectors.TRANSACTION_HISTORY_DATA_SELECTOR) is not None):
+                return False
+            return any(
+                alert.select_one('.a-alert-heading') is not None and
+                ' '.join(alert.select_one('.a-alert-heading').get_text().split()) == 'Oops. Something went wrong.' and
+                alert.select_one('.a-alert-content') is not None and
+                ' '.join(alert.select_one('.a-alert-content').get_text().split()) ==
+                'We encountered an error. Please refresh your page.'
+                for alert in response.parsed.select('.a-alert-container'))
+
         def _get_form_page(self, amazon_session, url, next_page_data):
             response = amazon_session.post(url, data=next_page_data)
             amazon_session.check_response(response, meta=next_page_data)
             # Amazon sometimes returns HTTP 200 with its refresh-required error
             # page instead of a ledger. Refresh once per history, never certify
             # that response as empty or relax parsing of the replacement page.
-            alerts = response.parsed.select('.a-alert-container')
-            if not self.refreshed and any(
-                    alert.select_one('.a-alert-heading') is not None and
-                    ' '.join(alert.select_one('.a-alert-heading').get_text().split()) == 'Oops. Something went wrong.' and
-                    alert.select_one('.a-alert-content') is not None and
-                    ' '.join(alert.select_one('.a-alert-content').get_text().split()) ==
-                    'We encountered an error. Please refresh your page.' for alert in alerts):
-                self.refreshed = True
-                response = amazon_session.post(url, data=next_page_data)
-                amazon_session.check_response(response, meta=next_page_data)
+            if self._is_load_failure(response):
+                if not self.refreshed:
+                    self.refreshed = True
+                    response = amazon_session.post(url, data=next_page_data)
+                    amazon_session.check_response(response, meta=next_page_data)
+                if self._is_load_failure(response):
+                    raise TransactionLoadFailure()
             return self.parse_page(response.parsed)
 
         def _parse_transaction_data_tag(self, tag):
@@ -559,7 +577,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
             recent_complete = True
             try:
                 recent = payment_history(session, look_back_days)
-            except LoginRequired:
+            except (LoginRequired, TransactionLoadFailure):
                 raise
             except Exception:
                 recent = []  # Existing display records remain usable, without payment authority.
@@ -590,7 +608,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         ledger = payment_history(session, look_back_days, number)
                         complete = bool(ledger) and all(e["complete"] and e["order_id"] == number for e in ledger)
                         charges = [e for e in ledger if (e["signed_cents"] or 0) < 0]
-                    except LoginRequired:
+                    except (LoginRequired, TransactionLoadFailure):
                         raise
                     except Exception:
                         pass
@@ -713,6 +731,9 @@ def main(argv=None):
     except LoginRequired:
         print("Amazon login required; use --login or the optional --browser-login with the same --config-path; unattended browser/CAPTCHA flows are disabled", file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE
+    except TransactionLoadFailure:
+        print("Amazon transaction_load_failure; transactions did not load after one refresh", file=sys.stderr)
+        return TRANSACTION_LOAD_FAILURE_EXIT_CODE
     except Exception:
         if args.browser_login:
             print("Amazon browser login failed; check the browser requirements lock, Chromium sandbox and supported challenge restrictions", file=sys.stderr)

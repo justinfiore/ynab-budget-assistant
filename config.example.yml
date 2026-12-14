@@ -15,6 +15,13 @@ retailers:
     enabled: true  # Set false to pause all Amazon fetching and processing without disabling other retailers
     enrichment: "memo_only"  # Opt-in item_categories changes live budget balances even before approval
     journal_file: "amazon-journal.json"  # Protected intent, ownership and item provenance; keep across runs
+    transaction_load_backoff:
+      max_hours: 48  # Optional positive integer cap; omitted defaults to 48 (schema version stays 2)
+    # Repeated refresh-required transaction-load errors pause only Amazon: 1, 2, 4, 8, 16, 32, 48 hours.
+    # Automatic state survives restarts in <journal_file>.load-cooldown, separate from enabled: false.
+    # Only a successful normal fetch requesting transaction history clears it; orders-only does not.
+    # Dry-run fetches/previews unless cooldown is active, and never changes the sidecar. Unsafe sidecars pause Amazon.
+    # Keep Nextcloud's manual pause through 2026-12-15 13:40:14 UTC and a manual browser test; see AMAZON.md.
     payment_accounts: {}  # Confirm with --amazon-payment-accounts; e.g. "python:visa:1234": "existing-account-id"
     categorization:
       categories: []  # Independent existing IDs; --amazon-categories selects them, with NO default

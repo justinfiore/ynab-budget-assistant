@@ -125,13 +125,15 @@ class BudgetAssistant {
         logger.info("Found ${ynabTransactions.size()} YNAB transactions")
         
         def amazonOrders = []
-        if (config.amazonEnabled) {
+        boolean runAmazon = config.amazonEnabled && !amazonService.shouldSkipAmazon()
+        if (runAmazon) {
             logger.info("Fetching Amazon orders...")
             try { amazonOrders = amazonService.getOrders() ?: [] }
             catch (Exception ignored) { logger.warn('Amazon retrieval failed; continuing independent Walmart processing') }
+            runAmazon = !amazonService.enrichmentBlocked
             logger.info("Found ${amazonOrders.size()} Amazon orders")
         } else {
-            logger.info('Amazon integration is disabled; skipping Amazon fetching and processing')
+            logger.info('Amazon integration is disabled or retrieval is paused; skipping Amazon fetching and processing')
         }
         
         // Fetch Walmart orders if enabled
@@ -153,7 +155,7 @@ class BudgetAssistant {
         def unprocessedTransactions = processor.getUnprocessedTransactions(ynabTransactions) ?: []
         logger.info("Found ${unprocessedTransactions.size()} unprocessed transactions")
         
-        if (config.amazonEnabled) {
+        if (runAmazon) {
             // Match and process Amazon orders
             logger.info("Matching transactions with Amazon orders...")
             def amazonMatches = matcher.findMatches(unprocessedTransactions, amazonOrders) ?: []

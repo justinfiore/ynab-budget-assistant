@@ -14,6 +14,7 @@ class ConfigSchema {
         amazon:[enabled:Boolean, email:String, email_password:String, forward_from_address:String, csv_file_path:String,
             order_fetcher:String, enrichment:String, journal_file:String, payment_accounts:Map,
             categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean], refund_email_evidence:[enabled:Boolean],
+            transaction_load_backoff:[max_hours:Integer],
             python:[executable:String, bridge_script:String, config_path:String, include_household_orders:Boolean,
                 timeout_seconds:Number, max_output_bytes:Number], imap_host:String, imap_port:Number],
         walmart:[enabled:Boolean, currency:String, allow_approved_uncategorized:Boolean, helper_executable:String,
@@ -65,6 +66,10 @@ class ConfigSchema {
             throw new IllegalArgumentException("Configuration migration required: ${path} uses legacy application properties. Run ${quotedScript} --input '${path.replace("'", "'\\''")}' --output '<new-config-path>' --legacy-working-directory '<old-working-directory>' --check, then --apply; see CONFIG_MIGRATION.md and use scripts/migrate-config.bat on Windows. In a source checkout run ./gradlew installDist first.")
         }
         validateKeys(config, VERSION_TWO, '')
+        def maxHours = config.retailers?.amazon?.transaction_load_backoff?.max_hours
+        if (maxHours != null && maxHours <= 0) {
+            throw new IllegalArgumentException('retailers.amazon.transaction_load_backoff.max_hours must be a positive whole number')
+        }
         if (!(config.budget instanceof Map) || !(config.budget.ynab instanceof Map) ||
             !(config.runtime instanceof Map) || !(config.retailers instanceof Map)) {
             throw new IllegalArgumentException('Configuration requires budget.ynab, runtime and retailers mappings')
