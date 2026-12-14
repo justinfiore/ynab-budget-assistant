@@ -17,6 +17,32 @@ The importer SHALL support optional `retailers.amazon.cache.retention_days`, def
 - **WHEN** retention is set to 3 days or to an invalid value
 - **THEN** 3 applies to both caches, while invalid values fail validation naming `retailers.amazon.cache.retention_days` without exposing credentials
 
+### Requirement: Cache can be disabled independently
+The importer SHALL support boolean `retailers.amazon.cache.enabled`, defaulting true when omitted. When false, it SHALL disable cache payload reads, updates, ordinary maintenance and fallback for both parts without disabling live retrieval, successful-part enrichment or transaction-load backoff. Explicit null and non-boolean settings SHALL fail with a secret-safe key-specific error. Only protected disposal of existing cache files SHALL remain permitted while disabled.
+
+#### Scenario: Cache setting is omitted
+- **WHEN** a valid configuration omits cache.enabled
+- **THEN** caching is enabled with the configured retention period, defaulting to 10 days
+
+#### Scenario: Disabled cache with live fetching allowed
+- **WHEN** caching is explicitly disabled and live Amazon retrieval is permitted
+- **THEN** successful live parts can reach enrichment without reading or updating either cache, while failed parts have no cache fallback
+
+#### Scenario: Disabled cache during cooldown
+- **WHEN** caching is disabled and an automatic cooldown is active
+- **THEN** Amazon fetching remains suppressed, no cached enrichment runs, and the existing cooldown and other retailers are unaffected
+
+### Requirement: Disabling cache disposes of existing documents
+With caching disabled, the next non-dry-run execution SHALL delete only the two derived cache documents under protected locks and no-follow owner/path checks, independently of live-fetch gates. Missing files SHALL be a no-op. Unsafe paths or deletion failures SHALL produce a secret-safe diagnostic without enabling cache use. Dry-run SHALL neither delete files nor create cleanup locks. Journal and cooldown state SHALL remain untouched.
+
+#### Scenario: Cache disabled with existing safe documents
+- **WHEN** a non-dry-run execution starts with caching disabled and both cache documents safely accessible
+- **THEN** both documents are deleted without Amazon contact, including during cooldown or manual Amazon pause, and durable journal/cooldown files remain unchanged
+
+#### Scenario: Disabled dry run or unsafe cache path
+- **WHEN** cache disable is evaluated during dry-run or a document path is unsafe
+- **THEN** dry-run leaves files unchanged, unsafe paths are not followed or deleted, diagnostics expose no payloads, and no cached records reach enrichment
+
 ### Requirement: Separate protected cache documents
 Orders and payment transactions SHALL persist in separate versioned owner-only files, separate from enrichment intent and cooldown state. Reads SHALL reject unsafe permissions, symlinks, oversized, malformed or unsupported documents. Writes SHALL be locked and atomic. Missing or rejected state SHALL make only that cache unavailable, without bypassing journal guards or preventing other retailers from running.
 
@@ -29,33 +55,49 @@ Orders and payment transactions SHALL persist in separate versioned owner-only f
 - **THEN** the prior file remains intact, independently valid live data remains usable for that run, and no other cache, cooldown or enrichment-intent record is overwritten by that failure
 
 ### Requirement: Independent record expiry
-Each record SHALL retain its own UTC last-successful-retrieval timestamp. It SHALL expire when its age reaches the configured retention duration, independent of other records and file modification time. Cache reads, failed requests and backoff skips SHALL NOT renew timestamps. Expired records SHALL be excluded before matching and pruned on the next safe non-dry-run cache maintenance write.
+Each order SHALL expire from its placed date and each payment from its completed date when UTC calendar age reaches retention days. Retrieval time and file age SHALL NOT determine expiry. Refetches SHALL NOT extend expiry for an unchanged source date. Expired records SHALL be excluded from replay and upserts, and pruned during every permitted non-dry-run maintenance pass, including fetch failure and cooldown. Missing, invalid or future source dates SHALL prohibit persistence and replay.
 
 #### Scenario: Records age differently across files
 - **WHEN** the retention is 10 days, one order is exactly 10 days old, another is 9 days old, and a payment is 2 days old
 - **THEN** only the first order expires, and neither the newer order nor the payment is renewed or expired by the other's age
 
 #### Scenario: Replay and restart do not extend retention
-- **WHEN** successive processes read cached data during a cooldown
-- **THEN** expiry remains based on each record's last successful retrieval, not process start, read time, order date or payment completed date
+- **WHEN** successive processes read cached data during cooldown or refetch the same records successfully
+- **THEN** expiry remains based on each order's placed date or payment's completed date, and expired history is neither renewed nor reinserted
+
+#### Scenario: Recently retrieved old history is not retained
+- **WHEN** retention is 10 days and a successful fetch today returns a 30-day-old order and a 2-day-old payment
+- **THEN** the order is not persisted under the strict source-date rule, the payment can be persisted independently, and missing order facts are not invented
+
+#### Scenario: Maintenance during a failed fetch prunes expired history
+- **WHEN** an enabled non-dry-run run encounters a fetch failure or timed cooldown with safe cache files containing expired records
+- **THEN** those records are excluded and removed by protected maintenance without replacing unexpired records with empty failure results
 
 ### Requirement: Refresh successful records without erasing history on failure
-Each successfully retrieved part SHALL upsert its validated records and refresh only those records' retrieval timestamps. Unexpired records absent from a successful fetch SHALL remain until expiry. A failed, unqualified or incomplete retrieval SHALL NOT replace or renew that part's cache. A qualified empty success SHALL be distinct from failure and SHALL NOT erase retained records or refresh their timestamps.
+Validated live records SHALL take precedence over cached copies of the same identity and update enabled caches only within source-date retention, without renewing expiry. Existing conflict safeguards SHALL remain. Unexpired absent records SHALL remain until expiry. Failed/unqualified retrieval SHALL NOT replace good payloads with empty/error data. Qualified empty success SHALL remain distinct from failure. Independent expiry pruning SHALL remove only expired records.
+
+#### Scenario: Live data differs from a cached copy
+- **WHEN** a successful retrieval supplies updated facts for an already cached record
+- **THEN** the live facts take precedence for that run and update the enabled cache if still within retention, while contradictions remain subject to existing financial-evidence safeguards
+
+#### Scenario: A recent payment references an expired original order
+- **WHEN** a recent payment references an order beyond retention and the old order details are successfully fetched
+- **THEN** those live details can serve the current run under existing guards but are not cached or retained until the payment expires; if live details fail later, the expired order does not reappear as fallback
 
 #### Scenario: Orders succeed while transactions fail
 - **WHEN** valid orders load but transaction retrieval fails
-- **THEN** the order cache refreshes successfully retrieved orders, the payment cache retains its prior timestamps and records, and enrichment combines usable orders with unexpired cached payments
+- **THEN** eligible retrieved orders update their cache, unexpired cached payments remain unchanged except for independent expiry pruning, and enrichment combines usable orders with those payments
 
 #### Scenario: Transactions succeed while orders fail
 - **WHEN** valid transactions load but order retrieval fails
-- **THEN** the payment cache refreshes successfully retrieved transactions, the order cache retains its prior timestamps and records, and enrichment combines unexpired cached orders with usable transactions
+- **THEN** eligible retrieved transactions update their cache, unexpired cached orders remain unchanged except for independent expiry pruning, and enrichment combines those orders with usable transactions
 
 #### Scenario: A successful empty response follows a populated cache
 - **WHEN** a part returns a qualified successful empty result
-- **THEN** it is recorded as successful without deleting or renewing retained records, and a successful requested transactions load can clear backoff under the dependent recovery contract
+- **THEN** it is recorded as successful without deleting unexpired retained records or renewing expiry, ordinary pruning still removes expired history, and a successful requested transactions load can clear backoff
 
 ### Requirement: Fallback respects retrieval controls
-For each failed or backoff-suppressed part, the importer SHALL load unexpired cached records and continue Amazon enrichment with available evidence. Cache fallback SHALL NOT initiate requests, clear backoff or imply live recovery. Disabled evidence sources SHALL remain disabled, and `retailers.amazon.enabled: false` SHALL suppress both live Amazon work and cache-based enrichment.
+When caching is enabled, each failed or backoff-suppressed part SHALL load unexpired cached records and continue enrichment with available evidence. Cache fallback SHALL NOT initiate requests, clear backoff or imply live recovery. Disabled evidence sources SHALL remain disabled, and `retailers.amazon.enabled: false` SHALL suppress both live Amazon work and cache-based enrichment.
 
 #### Scenario: Both fetches fail or are suppressed
 - **WHEN** both parts fail or live Amazon fetching is suppressed by automatic cooldown

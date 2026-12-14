@@ -6,9 +6,10 @@ Credit-card transactions often reach YNAB several days after Amazon data was suc
 
 ## What Changes
 
-- Persist retrieved Amazon orders and payment transactions in two separate owner-only cache files across process restarts. Retain each record independently from its own last successful retrieval timestamp.
-- Add one optional setting, `retailers.amazon.cache.retention_days`, defaulting to 10 positive whole days. **Assumption:** the user's “period” means one retention setting for both files, with record-level expiry, not two file-level timers. The existing configuration structure can express this without a second knob.
-- Track orders and payment retrieval outcomes separately. Refresh the successfully fetched part even when the other part fails; use unexpired cached records for each failed part. Failures, partial/unqualified responses and errors disguised as empty lists must not replace good cached records.
+- Persist retrieved Amazon orders and payment transactions in two separate owner-only cache files across process restarts. Expire each order from its order date and each payment from its transaction completed date, never from retrieval time. Repeated fetching must not keep old records alive or reinsert expired history.
+- Add `retailers.amazon.cache.enabled`, defaulting true. When false, disable cache reads, updates and fallback and delete the two cache files on the next non-dry-run execution without disabling live Amazon fetching or its backoff. Dry-run never deletes files.
+- Add one optional retention setting, `retailers.amazon.cache.retention_days`, defaulting to 10 positive whole days. **Assumption:** the user's “period” means one retention setting for both files, with record-level expiry, not two file-level timers. The existing configuration structure can express this without a second retention knob.
+- Track orders and payment retrieval outcomes separately. Successfully fetched records take precedence over cached copies and update the corresponding cache when within source-date retention, even when the other part fails. Use unexpired cached records for failed parts. Failures, partial/unqualified responses and errors disguised as empty lists must not replace good cached records. Recent payments do not extend retention of older linked orders; successfully retrieved older details can still serve the current run without being persisted.
 - During automatic fetch backoff, make no live Amazon requests and use both caches for enrichment. Retain the recognized transaction-load failure classification, one-refresh limit, progressive schedule, recovery rules and retailer isolation from the active backoff change. Generic order/payment failures get cache fallback but do not gain a new backoff classification.
 - Preserve record identity, duplicate-event multiplicity, source provenance and completeness uncertainty. Cached data can support ordinary memo and category processing, but cannot bypass financial qualification, fresh YNAB reads, ownership checks or journal recovery. Cache absence or expiry means missing evidence, never invented facts.
 - Keep the manual `retailers.amazon.enabled: false` pause stronger than cache fallback: no Amazon enrichment or fetching while disabled. Do not alter the protected Nextcloud configuration or the pause through 2026-12-15 13:40:14 UTC.
@@ -17,7 +18,7 @@ Credit-card transactions often reach YNAB several days after Amazon data was suc
 
 ### New Capabilities
 
-- `amazon-retrieval-cache`: Protected persistent order and payment caches, one retention setting, independent record expiry and per-part fallback for delayed YNAB arrivals.
+- `amazon-retrieval-cache`: Configurable cache enablement, protected persistent order and payment caches, one retention setting, independent source-date expiry and per-part fallback for delayed YNAB arrivals.
 
 ### Modified Capabilities
 
