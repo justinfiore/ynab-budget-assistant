@@ -36,8 +36,8 @@ class BudgetAssistant_UT extends Specification {
         def runner = Mock(com.ynab.budgetassistant.service.ProcessRunner)
         def amazon = new AmazonService(config, new com.ynab.budgetassistant.service.PythonAmazonOrderFetcher(config, runner),
             new com.ynab.budgetassistant.service.AmazonLoadCooldown(config, resumedClock))
-        String payload = new ObjectMapper().writeValueAsString([schema_version:1, orders: size ?
-            [[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10,items:[]]] : []])
+        String payload = new ObjectMapper().writeValueAsString([schema_version:2, outcomes:[orders:'success',payments:'success'], cancellations:[], orders: size ?
+            [[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10,items:[],financial_evidence:[:],payment_events:[]]] : []])
         def walmartOrders = [new com.ynab.budgetassistant.model.WalmartOrder(orderId:'fixture')]
         GroovyMock(com.ynab.budgetassistant.service.SheetzSource, global:true)
         mockYnabService.getWalmartPlanCurrency() >> 'USD'
@@ -69,7 +69,7 @@ class BudgetAssistant_UT extends Specification {
             [updated:0, high_confidence:0, medium_confidence:0, preview:preview]
         0 * mockProcessor.addAmazonLoginNotices(_, _, _)
         amazon.enrichmentBlocked == blocked
-        java.nio.file.Files.exists(cooldown.path) == (blocked || dry)
+        java.nio.file.Files.exists(cooldown.path) == (active || code == 4 || dry)
         !dry || Arrays.equals(before, java.nio.file.Files.readAllBytes(cooldown.path))
         def messages = appender.list*.formattedMessage
         messages.findAll { it.startsWith('Amazon dry-run preview: ') }.collect {
@@ -83,12 +83,12 @@ class BudgetAssistant_UT extends Specification {
 
         where:
         active | code | size | blocked | dry
-        true   | 4    | 0    | true    | false
-        false  | 4    | 0    | true    | false
+        true   | 4    | 0    | false   | false
+        false  | 4    | 0    | false   | false
         false  | 0    | 1    | false   | false
         false  | 0    | 0    | false   | false
-        true   | 4    | 0    | true    | true
-        false  | 4    | 0    | true    | true
+        true   | 4    | 0    | false   | true
+        false  | 4    | 0    | false   | true
         false  | 0    | 1    | false   | true
         false  | 0    | 0    | false   | true
     }
@@ -107,6 +107,7 @@ class BudgetAssistant_UT extends Specification {
             isValid() >> true
             isDryRun() >> false
             amazonEnabled >> true
+            amazonCacheEnabled >> true
             walmartEnabled >> false
         }
         mockYnabService = Mock(YNABService)
@@ -274,7 +275,7 @@ class BudgetAssistant_UT extends Specification {
         def runner = Stub(com.ynab.budgetassistant.service.ProcessRunner) {
             run(_, _, _) >>> [bridgeResult(3), bridgeResult(3), new com.ynab.budgetassistant.service.ProcessResult(
                 com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0,
-                '{"schema_version":1,"orders":[{"order_number":"recovered","order_placed_date":"2026-11-20","grand_total":10,"items":[{"title":"Recovered product","quantity":1}]}]}', '')]
+                '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[{"order_number":"recovered","order_placed_date":"2026-11-20","grand_total":10,"items":[{"title":"Recovered product","quantity":1}],"financial_evidence":{},"payment_events":[]}]}', '')]
         }
         def amazon = new AmazonService(config, new com.ynab.budgetassistant.service.PythonAmazonOrderFetcher(config, runner))
         def processor = new TransactionProcessor(config)
@@ -353,7 +354,7 @@ class BudgetAssistant_UT extends Specification {
         result || dryRun
         bridgeResult(1) || false
         new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.TIMED_OUT, 3, '', '') || false
-        new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0, '{"schema_version":1,"orders":[]}', '') || false
+        new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0, '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[]}', '') || false
         bridgeResult(3) || true
     }
 

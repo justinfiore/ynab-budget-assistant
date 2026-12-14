@@ -10,10 +10,12 @@ import jakarta.mail.internet.MimeMessage
 import spock.lang.Specification
 
 class EmailAmazonOrderFetcher_Characterization_UT extends Specification {
-    def "parses a regular email using the established negative expense sign"() {
+    def "regular email keeps expense sign and retains only genuine placed dates"() {
         given:
         def fetcher = new EmailAmazonOrderFetcher(new Configuration())
-        def message = regularMessage('Order #123-4567890-1234567\nTotal: $12.34 USD\n* Widget Quantity: 1 12.34 USD')
+        fetcher.retrievalQualified = true
+        def message = regularMessage('Order #123-4567890-1234567\nTotal: $12.34 USD\n* Widget Quantity: 1 12.34 USD\n' + placed)
+        message.setSentDate(Date.from(java.time.Instant.parse('2026-01-05T12:00:00Z')))
 
         when:
         AmazonOrder order = invoke(fetcher, 'parseOrderFromEmail', message)
@@ -23,6 +25,14 @@ class EmailAmazonOrderFetcher_Characterization_UT extends Specification {
         order.totalAmount == -12.34G
         !order.isReturn
         order.items*.title == ['Widget']
+        order.orderDate == date
+        fetcher.retrievalQualified == qualified
+
+        where:
+        placed                         | date         | qualified
+        'Ordered on January 2, 2026'    | '2026-01-02' | true
+        'Ordered on February 30, 2026'  | '2026-01-05' | false
+        ''                             | '2026-01-05' | false
     }
 
     def "uses configured lookback plus the established two-day email buffer"() {

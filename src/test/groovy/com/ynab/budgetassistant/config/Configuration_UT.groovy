@@ -9,6 +9,45 @@ import spock.lang.TempDir
 class Configuration_UT extends Specification {
     @TempDir File tempDir
 
+    def 'Amazon cache settings use defaults and accept explicit values'() {
+        given:
+        File file = new File(tempDir, 'cache.yml')
+        file.text = new org.yaml.snakeyaml.Yaml().dump([schema_version:2,
+            budget:[ynab:[api_key:'fixture-secret', budget_id:'budget']], runtime:[:],
+            retailers:[amazon:settings, walmart:[:], sheetz:[:]]])
+
+        when:
+        def config = new Configuration()
+        config.loadConfiguration(file)
+
+        then:
+        config.amazonCacheEnabled == enabled
+        config.amazonCacheRetentionDays == days
+
+        where:
+        settings                            | enabled | days
+        [:]                                 | true    | 10
+        [cache:[enabled:false, retention_days:3]] | false | 3
+    }
+
+    def 'Amazon cache rejects invalid explicit settings without disclosing values'() {
+        given:
+        Map input = [schema_version:2, budget:[ynab:[api_key:'fixture-secret',budget_id:'budget']], runtime:[:],
+            retailers:[amazon:[cache:[(key):value]],walmart:[:],sheetz:[:]]]
+
+        when:
+        ConfigSchema.validate(input, 'fixture.yml')
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains('retailers.amazon.cache.' + key)
+        !error.message.contains('fixture-secret')
+
+        where:
+        [key, value] << ([null, 0, -1, 1.5G, true, '3'].collect { ['retention_days', it] } +
+                         [null, 'true', 1].collect { ['enabled', it] })
+    }
+
     def 'transaction load cap defaults to 48 without changing schema version two'() {
         given:
         File file = new File(tempDir, 'backoff.yml')

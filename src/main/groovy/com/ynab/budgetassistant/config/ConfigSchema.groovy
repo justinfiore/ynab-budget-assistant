@@ -14,7 +14,7 @@ class ConfigSchema {
         amazon:[enabled:Boolean, email:String, email_password:String, forward_from_address:String, csv_file_path:String,
             order_fetcher:String, enrichment:String, journal_file:String, payment_accounts:Map,
             categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean], refund_email_evidence:[enabled:Boolean],
-            transaction_load_backoff:[max_hours:Integer],
+            transaction_load_backoff:[max_hours:Integer], cache:[enabled:Boolean, retention_days:Integer],
             python:[executable:String, bridge_script:String, config_path:String, include_household_orders:Boolean,
                 timeout_seconds:Number, max_output_bytes:Number], imap_host:String, imap_port:Number],
         walmart:[enabled:Boolean, currency:String, allow_approved_uncategorized:Boolean, helper_executable:String,
@@ -66,6 +66,17 @@ class ConfigSchema {
             throw new IllegalArgumentException("Configuration migration required: ${path} uses legacy application properties. Run ${quotedScript} --input '${path.replace("'", "'\\''")}' --output '<new-config-path>' --legacy-working-directory '<old-working-directory>' --check, then --apply; see CONFIG_MIGRATION.md and use scripts/migrate-config.bat on Windows. In a source checkout run ./gradlew installDist first.")
         }
         validateKeys(config, VERSION_TWO, '')
+        def cache = config.retailers?.amazon?.cache
+        if (cache instanceof Map) {
+            if (cache.containsKey('enabled') && !(cache.enabled instanceof Boolean)) {
+                throw new IllegalArgumentException('retailers.amazon.cache.enabled must be boolean')
+            }
+            if (cache.containsKey('retention_days') && (!(cache.retention_days instanceof Integer) || cache.retention_days <= 0)) {
+                throw new IllegalArgumentException('retailers.amazon.cache.retention_days must be a positive whole number')
+            }
+        } else if (config.retailers?.amazon instanceof Map && config.retailers.amazon.containsKey('cache')) {
+            throw new IllegalArgumentException('retailers.amazon.cache must be a mapping')
+        }
         def maxHours = config.retailers?.amazon?.transaction_load_backoff?.max_hours
         if (maxHours != null && maxHours <= 0) {
             throw new IllegalArgumentException('retailers.amazon.transaction_load_backoff.max_hours must be a positive whole number')

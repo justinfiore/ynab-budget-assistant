@@ -29,6 +29,9 @@ retailers:
       # No provider or paid inference is enabled by default. Never put a provider key in YAML.
     # transaction_evidence:
     #   enabled: false  # Default true ONLY in Python mode; explicit true elsewhere requires Python settings
+    cache:
+      enabled: true  # Disable to dispose of the two disposable retrieval caches on the next non-dry run
+      retention_days: 10  # Positive whole days from the original order or completed payment date
     refund_email_evidence:
       enabled: false  # Python mode must explicitly opt into IMAP refund notices; never changes purchase source
     # Select exactly one automatic source: "email" (the default) or "python".

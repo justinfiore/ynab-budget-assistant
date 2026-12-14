@@ -10,8 +10,8 @@ in place so it can be resumed by setting `enabled: true` after a cooldown.
 If an existing transactions request returns HTTP 200 with the exact alerts
 "Oops. Something went wrong." and "We encountered an error. Please refresh your page."
 and no transaction form or JSON, the bridge repeats the request once. If that
-page persists, it exits with `transaction_load_failure` (code 4), discards that
-run's Amazon results, and pauses Amazon only. This is distinct from login-required
+page persists, it exits with `transaction_load_failure` (code 4), retains any
+independently qualified orders, and pauses live Amazon retrieval only. This is distinct from login-required
 (code 3), an empty qualified ledger, and other retrieval errors. It does not
 confirm account throttling and adds no Wallet request or recovery probe.
 
@@ -26,23 +26,116 @@ its cooldown update; an overlapping run skips Amazon while other retailers conti
 Logs report the failure class, count, expiry and resumed-fetch outcome without
 page bodies or account details.
 
-During cooldown, Amazon login, orders, CSV, transaction evidence, refund email,
-enrichment and login notices are skipped. Walmart and Sheetz follow their own
-settings. At expiry the normal fetch resumes once: a successful schema-v1
-envelope from a fetch that requested transaction history clears the sidecar,
+During cooldown, Amazon login, orders, CSV, transaction evidence, refund email
+and login notices are skipped. Enabled retrieval caches can still supply enrichment.
+Walmart and Sheetz follow their own settings. At expiry the normal fetch resumes
+once: a qualified successful requested payments outcome clears the sidecar,
 including a qualified empty ledger. An orders-only fetch does not clear it.
 The same failure doubles the next wait from that fetch's start up to the cap.
-Dry-run obeys an active cooldown: it skips Amazon contact and previews and logs
-the expiry. With no active cooldown, including after expiry, dry-run fetches and
+Dry-run obeys an active cooldown: it skips Amazon contact, previews usable cached
+evidence and logs the expiry. With no active cooldown, including after expiry, dry-run fetches and
 previews Amazon normally. It never creates, extends or clears the sidecar,
 whether the fetch succeeds or encounters a transaction-load failure.
 
 This timer never changes `retailers.amazon.enabled`. The operator's manual
 `enabled: false` pause remains authoritative, including the protected Nextcloud
 cooldown through **2026-12-15 13:40:14 UTC**. Do not re-enable Amazon before that
-boundary and a manual browser test. Remove a sidecar by hand only after a manual
-browser test confirms recovery. Fixture tests do not perform that test or contact
-Amazon. Keeping memo-only enrichment from a failed ledger is outside this change.
+boundary and a separately authorized manual browser test. Reaching that timestamp
+or installing this feature never re-enables Amazon. Do not clear cooldown or the
+enrichment journal to force recovery. Fixture tests do not contact Amazon.
+
+## Disposable retrieval caches
+
+`retailers.amazon.cache.enabled` defaults to true and `retention_days` defaults
+to 10. Retention accepts only positive whole days. The two owner-only, locked,
+atomically replaced files are `<resolved journal_file>.orders-cache.json` and
+`<resolved journal_file>.payments-cache.json`. They start empty: only successful
+qualified retrievals populate them. Order facts, refund notices and payment
+occurrences remain separate from durable enrichment intent and cooldown state.
+No credentials, addresses, raw bridge responses, pages, YNAB snapshots or provider
+decisions belong in these files.
+
+Expiry uses UTC calendar dates from the source, never retrieval time. With ten
+days of retention, a December 1 order expires at December 11 00:00 UTC even when
+refetched hourly. A December 9 payment does not extend that order's life. Older
+details retrieved successfully can support that run but cannot reappear from
+cache after a later failure. Missing, invalid or future dates are not retained.
+Expired records are immediately excluded; physical pruning waits for a permitted
+non-dry-run pass, including failures or automatic cooldown. Manual pause and
+dry-run leave the files untouched. Shortening retention applies on the next read.
+
+Successful live observations take precedence without deleting unexpired omitted
+history. Orders and payments can fail independently; a failed part does not
+refresh its records. A successful empty payments response can clear cooldown
+without erasing retained history. Cache replay never clears or extends cooldown.
+Unsafe health state or an unavailable retrieval lock blocks all Amazon work;
+an unsafe cache makes only that file unavailable and is not overwritten.
+
+Mixed retrieval times do not establish a complete ledger. The payment document
+retains a coverage record identifying its order facts and every required payment
+group. Replay restores payment completeness only when the matching observations,
+scope, fingerprints and all members survive without contradictions. When payment
+evidence is enabled, missing or changed constituents block purchase allocation
+even on the order-backed path; independently eligible memo or linked-uncategorized
+work can continue. With payment evidence explicitly disabled, complete retained
+order facts can still use the existing independently qualified order-only path.
+Refund notices preserve source occurrence identity and multiplicity, and ambiguous
+equal-value credits stay ambiguous. Cancellations suppress retained purchase facts
+and preserve negative payment occurrences as competitors.
+
+When order traversal fails, a payment marked `order_traversal_failed` can regain
+purchase scope only from compatible unexpired order facts that positively establish
+eligibility within the current lookback. This does not restore item-allocation
+completeness. Replay reevaluates the current lookback, so purchase authorization
+does not survive beyond that window just because retention is longer. Historical
+refund payments also remain competitors. Historical, cancelled, excluded and
+unknown orders stay competitors. A retained charge whose original purchase facts
+have expired or no longer establish current scope stays a competitor; its newer
+payment date cannot preserve purchase authorization.
+All account mapping, fresh-parent/read-back, human ownership and journal-recovery
+checks still run against YNAB; a cached record is never write authorization.
+
+Scope includes the source/session location, selected purchase source, Household
+setting, mailbox/CSV identity, lookback and evidence opt-ins, without credential
+values. Incompatible scopes are unavailable. **When an upstream account changes
+in place at the same config/session path, stop the updater and discard only these
+two disposable cache documents before restarting.** Do not delete the journal
+or cooldown. Paths cannot detect that account switch without a new request.
+
+Setting `cache.enabled: false` bypasses reads, ordinary maintenance and fallback.
+The next non-dry run independently disposes of the two safe documents under their
+protected locks, even during cooldown or manual Amazon pause. Missing files are a
+no-op; unsafe paths or failed deletion remain unused and produce a diagnostic.
+Dry-run neither deletes them nor creates disposal locks. Deletion does not erase
+backups. The default names match the existing `amazon-journal.json*` ignore rule;
+custom journal locations need equivalent ignore and backup exclusions and
+owner-only directory access. Deployment policy for these disposable files is
+**exclude them from backups**; durable journal backups remain separate. Confirm
+that exclusion on the deployment host before deployment without changing the
+protected pause.
+
+Cache diagnostics report part, origin/count, excluded dates and bounded failure
+reasons, never record contents. Dry-run can preview retained evidence during
+cooldown and live-plus-cache evidence otherwise, without changing cache, cooldown,
+journal or YNAB data. Existing dry-run previews themselves contain private
+transaction details and must be reviewed before sharing.
+
+The application explicitly negotiates bridge `--outcomes-v2`: schema version 2
+has independent `orders` and `payments` outcomes (`success`, `failed`, or payments
+`not_requested`) and a cancellation list. Only a validated bounded envelope on
+exit 0 or the named exit 4 can contribute successful parts. Exit 3, other exits,
+timeouts, overflow and malformed output cannot refresh either cache. Legacy
+schema-v1 list callers remain supported without the flag. Nonfatal order failure
+can finish the enabled payment phase in the same session; a recognized load
+failure stops further requests. The one-refresh, request/output bounds and
+no-probe/no-Wallet restrictions remain unchanged. Email parse failures and invalid
+CSV rows cannot certify that source as a complete successful retrieval.
+Regular purchase emails need a valid explicit `Ordered on …` placed date to
+qualify for retention. Missing/invalid placed dates and Subscribe & Save delivery
+dates keep their established live display behavior but make that email batch
+live-only. CSV retention requires the documented header, original ISO order dates,
+numeric prices and positive explicit quantities; permissive live parsing does not
+certify malformed rows for caching.
 
 Amazon defaults to `retailers.amazon.enrichment: memo_only`. This updates summaries and
 links, not categories. The optional `item_categories` mode writes categories or

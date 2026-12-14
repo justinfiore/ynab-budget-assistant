@@ -28,6 +28,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
     private static final Logger logger = LoggerFactory.getLogger(EmailAmazonOrderFetcher.class)
 
     private final Configuration config
+    boolean retrievalQualified
 
     // Email patterns for Amazon order confirmations
     private static final List<String> AMAZON_EMAIL_PATTERNS = [
@@ -76,6 +77,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
      */
     List<AmazonOrder> fetchOrders() {
         List<AmazonOrder> orders = []
+        retrievalQualified = false
 
         // Try email parsing first
         if (config.amazonEmail && config.amazonEmailPassword) {
@@ -139,6 +141,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
                     new ReceivedDateTerm(ComparisonTerm.GT, fromDate)
                 )
             )
+            retrievalQualified = true
             logger.info("Num Amazon Messages: ${messages.length}")
             if(messages != null) {
                 logger.info("Found ${messages.length} Amazon order emails")
@@ -171,9 +174,12 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
                                                    (config.amazonForwardFromAddress && fromAddress.contains(config.amazonForwardFromAddress.toLowerCase())))
 
                     if (isSubscribeAndSave) {
+                        // Delivery dates and synthetic IDs do not establish an original purchase date for retention.
+                        retrievalQualified = false
                         logger.debug("Detected Subscribe and Save email")
                         // S&S emails return multiple orders (one per item)
                         List<AmazonOrder> subscriptionOrders = parseSubscriptionOrdersFromEmail(message)
+                        if (!subscriptionOrders) retrievalQualified = false
                         subscriptionOrders.each { order ->
                             if (order) {
                                 orderMap[order.orderId] = order
@@ -182,6 +188,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
                         }
                     } else {
                         AmazonOrder order = parseOrderFromEmail(message)
+                        if (!order) retrievalQualified = false
                         if (order) {
                             // Merge with existing order if same order ID
                             String sourceKey = order.isReturn ? order.orderId + '/' + (order.sourceOccurrence ?: UUID.randomUUID()) : order.orderId
@@ -196,6 +203,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
                         }
                     }
                 } catch (Exception e) {
+                    retrievalQualified = false
                     logger.warn("Error parsing email: ${e.message}")
                 }
             }
@@ -206,6 +214,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
             return orders
 
         } catch (Exception e) {
+            retrievalQualified = false
             logger.error("Error fetching orders from email: ${e.message}", e)
             return []
         }
@@ -314,6 +323,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
             return orders
 
         } catch (Exception e) {
+            retrievalQualified = false
             logger.error("Error parsing subscription from email: ${e.message}", e)
             return []
         }
@@ -348,6 +358,16 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
             String orderId = orderIdMatcher.group(1)
             Boolean isReturn = false
             String orderDate = sdf.format(message.getSentDate())
+            Matcher placed = ORDER_DATE_PATTERN.matcher(content)
+            if (placed.find()) {
+                try {
+                    orderDate = LocalDate.parse(placed.group(1), DateTimeFormatter.ofPattern('MMMM d, uuuu', Locale.US)
+                        .withResolverStyle(java.time.format.ResolverStyle.STRICT)).toString()
+                } catch (Exception ignored) { retrievalQualified = false }
+            } else {
+                // Keep the established live display fallback, but never retain it as a placed date.
+                retrievalQualified = false
+            }
 
             // Extract total amount
             Matcher totalMatcher = TOTAL_PATTERN.matcher(content)
@@ -380,6 +400,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
             return order
 
         } catch (Exception e) {
+            retrievalQualified = false
             logger.error("Error parsing order from email: ${e.message}", e)
             return null
         }
@@ -407,6 +428,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
                 return textContent.toString()
             }
         } catch (Exception e) {
+            retrievalQualified = false
             logger.warn("Error extracting email content: ${e.message}")
         }
         return ""
@@ -520,6 +542,7 @@ class EmailAmazonOrderFetcher implements AmazonOrderFetcher {
             return refundOrder
 
         } catch (Exception e) {
+            retrievalQualified = false
             logger.error("Error parsing refund from email: ${e.message}", e)
             return null
         }

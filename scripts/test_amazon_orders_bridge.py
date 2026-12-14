@@ -45,7 +45,7 @@ class Item:
 
 
 class BridgeTests(unittest.TestCase):
-    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False):
+    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False, detail_error_after=None):
         calls = []
         self.details = []
         root = types.ModuleType("amazonorders")
@@ -86,6 +86,8 @@ class BridgeTests(unittest.TestCase):
                 return history(**filters)
             def details(parsed, **kwargs):
                 self.details.append(parsed.order_number)
+                if len(self.details) == detail_error_after:
+                    raise RuntimeError('fixture detail failure')
                 return parsed
             def old_details(number):
                 self.details.append(number)
@@ -175,6 +177,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Amazon login required", errors)
         self.assertNotIn("sensitive challenge data", errors)
 
+    def test_negotiated_cancellations_survive_display_filter_and_override_active_duplicate(self):
+        today = dt.date.today()
+        number = '113-8849250-2919462'
+        history = {today.year: [Order(number, today, 5), Order(number, today, 5, cancelled=True)]}
+        code, output, _, _ = self.run_bridge(history, ['--outcomes-v2'])
+        result = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual([{'order_number': number, 'order_placed_date': str(today)}], result['cancellations'])
+        self.assertEqual([], result['orders'])
+        self.assertEqual({'orders': 'success', 'payments': 'not_requested'}, result['outcomes'])
+
     def test_only_explicit_redirect_errors_require_login_without_response_evidence(self):
         for error in [RedirectError('redirect'), SignInError('rejected'),
                       SignInError('Amazon login required'), RuntimeError('network unavailable'), ValueError('parse failed')]:
@@ -184,6 +197,65 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(3 if isinstance(error, RedirectError) else 1, code)
                     self.assertEqual('', output)
                     self.assertEqual(isinstance(error, RedirectError), 'Amazon login required' in errors)
+
+    def test_negotiated_outcomes_keep_independent_results(self):
+        today = dt.date.today()
+        number = '113-8849250-2919462'
+        event = {'key': 'fixture', 'order_id': number, 'date': str(today), 'signed_cents': -100,
+                 'payment_identity': 'python:visa:1234', 'currency': 'USD', 'complete': True, 'source': 'python'}
+        with patch.object(bridge, 'payment_history', return_value=[event]) as payments:
+            code, output, _, _ = self.run_bridge(arguments=['--outcomes-v2', '--transaction-evidence'],
+                                                  history_error=RuntimeError('order failure'))
+        result = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual({'orders': 'failed', 'payments': 'success'}, result['outcomes'])
+        self.assertEqual(1, payments.call_count)
+        self.assertTrue(result['orders'][0]['payment_events'][0]['competition_only'])
+        self.assertEqual('order_traversal_failed', result['orders'][0]['payment_events'][0]['competition_reason'])
+        self.assertFalse(result['orders'][0]['financial_evidence']['purchase_eligible'])
+
+        with patch.object(bridge, 'payment_history', side_effect=RuntimeError('payment failure')):
+            code, output, _, _ = self.run_bridge({today.year: [Order(number, today, 1)]},
+                                                  ['--outcomes-v2', '--transaction-evidence'])
+        result = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual({'orders': 'success', 'payments': 'failed'}, result['outcomes'])
+        self.assertEqual([], result['orders'][0]['payment_events'])
+        self.assertFalse(result['orders'][0]['financial_evidence']['payments_complete'])
+
+        code, output, _, _ = self.run_bridge(arguments=['--outcomes-v2'])
+        self.assertEqual(0, code)
+        self.assertEqual({'orders': 'success', 'payments': 'not_requested'}, json.loads(output)['outcomes'])
+
+    def test_negotiated_partial_failure_cannot_reset_the_detail_budget(self):
+        today = dt.date.today()
+        refund_id = '113-9999999-9999999'
+        event = {'key': 'refund', 'order_id': refund_id, 'date': str(today), 'signed_cents': 100,
+                 'payment_identity': 'python:visa:1234', 'currency': 'USD', 'complete': True, 'source': 'python'}
+        for count, fail_after, expected_code, expected_calls in [(201, None, 1, 200), (200, 200, 1, 200), (199, None, 0, 200)]:
+            with self.subTest(count=count, fail_after=fail_after):
+                history = {today.year: [Order(f'113-{i:07d}-0000000', today, 1) for i in range(count)]}
+                with patch.object(bridge, 'payment_history', side_effect=lambda session, days, order_id=None: [] if order_id else [event]):
+                    code, output, _, _ = self.run_bridge(history, ['--outcomes-v2', '--transaction-evidence'],
+                                                        detail_error_after=fail_after)
+                self.assertEqual(expected_calls, len(self.details))
+                self.assertEqual(expected_code, code)
+                if code:
+                    self.assertEqual('', output)
+
+    def test_negotiated_load_failure_retains_only_order_facts(self):
+        today = dt.date.today()
+        number = '113-8849250-2919462'
+        with patch.object(bridge, 'payment_history', side_effect=bridge.TransactionLoadFailure()) as payments:
+            code, output, _, _ = self.run_bridge({today.year: [Order(number, today, 1)]},
+                                                  ['--outcomes-v2', '--transaction-evidence'])
+        result = json.loads(output)
+        self.assertEqual(4, code)
+        self.assertEqual(1, payments.call_count)
+        self.assertEqual({'orders': 'success', 'payments': 'failed'}, result['outcomes'])
+        self.assertEqual(number, result['orders'][0]['order_number'])
+        self.assertEqual([], result['orders'][0]['payment_events'])
+        self.assertFalse(result['orders'][0]['financial_evidence']['payments_complete'])
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install requirements-amazon-orders.txt for the real-library contract test")
     def test_real_library_classifies_response_evidence_not_sign_in_exception_text(self):

@@ -29,6 +29,10 @@ class TransactionLoadFailure(Exception):
     """The transactions refresh-required page persisted after one refresh."""
 
 
+class RetrievalLimitExceeded(ValueError):
+    """A retrieval budget was exhausted; no partial result may qualify."""
+
+
 def cents(raw):
     if raw is None or isinstance(raw, bool):
         return None
@@ -539,7 +543,7 @@ def create_session(config_path, interactive=False, browser_login=False):
                            debug=False, auth_forms=forms, **credentials)
 
 
-def load_history(config_path, look_back_days, account_only=False, transaction_evidence=False):
+def load_history(config_path, look_back_days, account_only=False, transaction_evidence=False, outcomes=None, cancellations=None):
     session = create_session(config_path)
     config = session.config
     orders_class = getattr(importlib.import_module("amazonorders.orders"), "AmazonOrders")
@@ -553,26 +557,46 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
         history = []
         seen = set()
         summary_facts = {}
-        for year in range(cutoff.year, dt.date.today().year + 1):
-            summaries = orders.get_orders(year=year, full_details=False,
-                                          family_member_id="self" if account_only else None)
-            for order in summaries:
-                placed = date_value(value(order, "order_placed_date"))
-                number = value(order, "order_number")
-                if not placed or placed < cutoff or not number or value(order, "cancelled"):
-                    continue
-                facts = [str(placed), cents(value(order, "grand_total"))]
-                if number in seen:
-                    if summary_facts[number] != facts:
-                        next(o for o in history if value(o, "order_number") == number).bridge_conflicting_summary = True
-                    continue
-                summary_facts[number] = facts
-                seen.add(number)
-                if len(seen) > 200:
-                    raise ValueError("Order detail bound")
-                # Reuse the pinned parser's detail builder so Whole Foods and
-                # unsupported summary types keep their existing semantics.
-                history.append(orders._build_order(order.parsed, full_details=True, current_index=order.index))
+        detail_attempts = 0
+        try:
+            for year in range(cutoff.year, dt.date.today().year + 1):
+                summaries = orders.get_orders(year=year, full_details=False,
+                                              family_member_id="self" if account_only else None)
+                for order in summaries:
+                    placed = date_value(value(order, "order_placed_date"))
+                    number = value(order, "order_number")
+                    if not placed or placed < cutoff or not number:
+                        continue
+                    if value(order, "cancelled"):
+                        if cancellations is not None:
+                            existing = cancellations.get(number)
+                            cancellations[number] = min(existing, str(placed)) if existing else str(placed)
+                            if len(cancellations) > 200:
+                                raise RetrievalLimitExceeded("Cancellation bound")
+                        continue
+                    facts = [str(placed), cents(value(order, "grand_total"))]
+                    if number in seen:
+                        if summary_facts[number] != facts:
+                            next(o for o in history if value(o, "order_number") == number).bridge_conflicting_summary = True
+                        continue
+                    summary_facts[number] = facts
+                    seen.add(number)
+                    if detail_attempts >= 200:
+                        raise RetrievalLimitExceeded("Order detail bound")
+                    detail_attempts += 1
+                    history.append(orders._build_order(order.parsed, full_details=True, current_index=order.index))
+        except (LoginRequired, RetrievalLimitExceeded, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
+            raise
+        except Exception:
+            if outcomes is None:
+                raise
+            outcomes['orders'] = 'failed'
+            history, seen = [], set()
+            if cancellations is not None:
+                cancellations.clear()
+        if cancellations:
+            history = [order for order in history if value(order, "order_number") not in cancellations]
+            seen.difference_update(cancellations)
         if transaction_evidence:
             recent_complete = True
             try:
@@ -582,17 +606,22 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
             except Exception:
                 recent = []  # Existing display records remain usable, without payment authority.
                 recent_complete = False
+                if outcomes is not None:
+                    outcomes['payments'] = 'failed'
             by_id = {value(order, "order_number"): order for order in history}
             for event in recent:
                 number = event["order_id"]
                 if number not in by_id and re.fullmatch(r"\d{3}-\d{7}-\d{7}", str(number)):
                     if len(by_id) >= 200:
-                        raise ValueError("Order detail bound")
+                        raise RetrievalLimitExceeded("Order detail bound")
                     # Recent charges outside purchase lookback still compete, but do
                     # not trigger purchase-detail backfill or authorize historical writes.
                     by_id[number] = {"order_number": number}
                     if any(e["order_id"] == number and (e["signed_cents"] or 0) > 0 and
                            date_value(e["date"]) >= cutoff for e in recent):
+                        if detail_attempts >= 200:
+                            raise RetrievalLimitExceeded("Order detail bound")
+                        detail_attempts += 1
                         try:
                             by_id[number] = orders.get_order(number)
                         except LoginRequired:
@@ -611,6 +640,8 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     except (LoginRequired, TransactionLoadFailure):
                         raise
                     except Exception:
+                        if outcomes is not None:
+                            outcomes['payments'] = 'failed'
                         pass
                 # A single charge in each source can corroborate despite date
                 # differences. Never collapse repeated occurrences within a source.
@@ -640,6 +671,15 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         if ((event["signed_cents"] or 0) < 0 and event["order_id"] not in seen or
                                 (event["signed_cents"] or 0) > 0 and date_value(event["date"]) < cutoff):
                             merged["competition_only"] = True
+                            if outcomes is not None:
+                                if (event["signed_cents"] or 0) > 0:
+                                    merged["competition_reason"] = "historical_refund"
+                                elif cancellations and event["order_id"] in cancellations:
+                                    merged["competition_reason"] = "cancelled_order"
+                                elif outcomes['orders'] == 'failed':
+                                    merged["competition_reason"] = "order_traversal_failed"
+                                else:
+                                    merged["competition_reason"] = "outside_purchase_scope"
                         combined.append(merged)
                 complete = complete and all(e["complete"] for e in combined if (e["signed_cents"] or 0) < 0)
                 if isinstance(order, dict):
@@ -656,6 +696,21 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
             else:
                 order.bridge_purchase_eligible = eligible
         return history
+    except TransactionLoadFailure as error:
+        if outcomes is not None:
+            outcomes['payments'] = 'failed'
+            # Never publish a partly traversed payment ledger as a successful part.
+            for order in history:
+                if isinstance(order, dict):
+                    order['bridge_payment_events'] = []
+                    order['bridge_payments_complete'] = False
+                    order['bridge_purchase_eligible'] = value(order, 'order_number') in seen
+                else:
+                    order.bridge_payment_events = []
+                    order.bridge_payments_complete = False
+                    order.bridge_purchase_eligible = value(order, 'order_number') in seen
+            error.orders = history if outcomes['orders'] == 'success' else []
+        raise
     except auth_errors.AmazonAuthRedirectError as error:
         raise LoginRequired("Amazon sign-in is required") from error
     except auth_errors.AmazonAuthSignInError as error:
@@ -680,12 +735,31 @@ def preflight(config_path):
     print(json.dumps({"schema_version": SCHEMA_VERSION, "package_version": getattr(module, "__version__", "unknown"), "config_path": config_path}))
 
 
+def history_records(history, look_back_days, outcomes=None):
+    cutoff = dt.date.today() - dt.timedelta(days=look_back_days)
+    unique = {}
+    for order in history:
+        record = serialize(order)
+        if outcomes is not None and outcomes['payments'] != 'success':
+            record['payment_events'] = []
+            record['financial_evidence']['payments_complete'] = False
+        order_date = date_value(record["order_placed_date"])
+        if record["payment_events"] and record["order_number"]:
+            unique[record["order_number"]] = record
+        elif (order_date and order_date >= cutoff and record["order_number"] and
+                isinstance(record["grand_total"], (int, float)) and record["grand_total"] > 0 and
+                not record["cancelled"] and record["order_number"] not in unique):
+            unique[record["order_number"]] = record
+    return list(unique.values())
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Emit amazon-orders history as schema-v1 JSON.")
     parser.add_argument("--config-path", required=True)
     parser.add_argument("--look-back-days", type=int, default=30)
     parser.add_argument("--account-only", action="store_true", help="Exclude other Amazon Household members' orders.")
     parser.add_argument("--transaction-evidence", action="store_true", help="Retrieve bounded payment events in this authenticated session.")
+    parser.add_argument("--outcomes-v2", action="store_true", help="Request independent retrieval outcomes.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Verify package/schema without fetching account data.")
     mode.add_argument("--login", action="store_true", help="Interactive password/OTP login with the bridge's network restrictions.")
@@ -715,23 +789,28 @@ def main(argv=None):
             return 0
         if args.look_back_days <= 0:
             raise ValueError("look-back-days must be positive")
-        cutoff = dt.date.today() - dt.timedelta(days=args.look_back_days)
-        unique = {}
-        for order in load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence):
-            record = serialize(order)
-            order_date = date_value(record["order_placed_date"])
-            if record["payment_events"] and record["order_number"]:
-                unique[record["order_number"]] = record
-            elif (order_date and order_date >= cutoff and record["order_number"] and
-                    isinstance(record["grand_total"], (int, float)) and record["grand_total"] > 0 and
-                    not record["cancelled"] and record["order_number"] not in unique):
-                unique[record["order_number"]] = record
-        print(json.dumps({"schema_version": SCHEMA_VERSION, "orders": list(unique.values())}, default=str, separators=(",", ":")))
+        outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'} if args.outcomes_v2 else None
+        cancellations = {} if args.outcomes_v2 else None
+        history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations)
+        envelope = {'schema_version': 2 if outcomes is not None else SCHEMA_VERSION,
+                    'orders': history_records(history, args.look_back_days, outcomes)}
+        if outcomes is not None:
+            envelope['outcomes'] = outcomes
+            envelope['cancellations'] = [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]
+        print(json.dumps(envelope, default=str, separators=(",", ":")))
         return 0
     except LoginRequired:
         print("Amazon login required; use --login or the optional --browser-login with the same --config-path; unattended browser/CAPTCHA flows are disabled", file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE
-    except TransactionLoadFailure:
+    except TransactionLoadFailure as error:
+        if args.outcomes_v2 and hasattr(error, 'orders'):
+            try:
+                print(json.dumps({'schema_version': 2, 'outcomes': outcomes,
+                                  'orders': history_records(error.orders, args.look_back_days, outcomes),
+                                  'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]},
+                                 default=str, separators=(',', ':')))
+            except Exception:
+                pass  # A malformed partial result is not safe to publish.
         print("Amazon transaction_load_failure; transactions did not load after one refresh", file=sys.stderr)
         return TRANSACTION_LOAD_FAILURE_EXIT_CODE
     except Exception:

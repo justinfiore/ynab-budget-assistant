@@ -27,6 +27,24 @@ class AmazonLoadCooldown_UT extends Specification {
         new ObjectMapper().readValue(Files.readAllBytes(cooldown().path), Map)
     }
 
+    def 'timed cooldown and unsafe state remain distinguishable'() {
+        expect:
+        cooldown().state == AmazonLoadCooldown.State.READY
+
+        when:
+        cooldown().failed()
+
+        then:
+        cooldown().state == AmazonLoadCooldown.State.ACTIVE
+        cooldown(start.plusSeconds(3600)).state == AmazonLoadCooldown.State.READY
+
+        when:
+        Files.writeString(cooldown().path, '{"version":2}')
+
+        then:
+        cooldown().state == AmazonLoadCooldown.State.UNSAFE
+    }
+
     def 'persists progressive UTC expiry across restarts, capped at configured hours'() {
         given:
         config.amazonTransactionLoadBackoffMaxHours = cap
@@ -115,7 +133,7 @@ class AmazonLoadCooldown_UT extends Specification {
         Arrays.equals(before, Files.readAllBytes(path))
     }
 
-    def 'only exit four starts backoff and discards CSV and partial output'() {
+    def 'only exit four starts backoff and stops subsequent CSV retrieval'() {
         given:
         def runner = Mock(ProcessRunner)
         def fetcher = new PythonAmazonOrderFetcher(config, runner)
@@ -129,7 +147,7 @@ class AmazonLoadCooldown_UT extends Specification {
         then:
         1 * runner.run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT, code, '{"schema_version":1,"orders":[]}', '')
         fetcher.loginRequired == login
-        service.enrichmentBlocked == blocked
+        !service.enrichmentBlocked
         Files.exists(cooldown().path) == blocked
         orders.size() == (blocked ? 0 : 1)
 
@@ -138,6 +156,28 @@ class AmazonLoadCooldown_UT extends Specification {
         4    | false | true
         3    | true  | false
         1    | false | false
+    }
+
+    def 'positive cancellation suppresses competing purchase facts without discarding payment occurrences'() {
+        given:
+        config.amazonCsvFilePath = new File(directory, 'orders.csv').path
+        new File(config.amazonCsvFilePath).text = 'Order ID,Order Date,Title,Price,Quantity\norder,2026-12-01,fixture,10,1'
+        def payload = new ObjectMapper().writeValueAsString([schema_version:2,
+            outcomes:[orders:'success',payments:'success'], cancellations:[[order_number:'order',order_placed_date:'2026-12-01']],
+            orders:[[order_number:'order',order_placed_date:'2026-12-01',grand_total:10,financial_evidence:[purchase_eligible:false],
+                     payment_events:[[key:'charge',order_id:'order',signed_cents:-1000],[key:'refund',order_id:'order',signed_cents:1000]]]]])
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.SUCCESS, 0, payload, '') }
+
+        when:
+        def orders = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner), cooldown()).getOrders()
+
+        then:
+        orders.size() == 1
+        orders[0].orderDate == null
+        orders[0].paymentEvents*.key == ['charge', 'refund']
+        orders[0].paymentEvents[0].competition_only
+        orders[0].paymentEvents[0].competition_reason == 'cancelled_order'
+        !orders[0].paymentEvents[1].competition_only
     }
 
     def 'expired cooldown resumes one normal fetch and clears only transaction-enabled valid envelopes'() {
@@ -162,9 +202,10 @@ class AmazonLoadCooldown_UT extends Specification {
 
         where:
         evidence | payload                                                                                                                               | size | cleared
-        true     | '{"schema_version":1,"orders":[]}'                                                                                                    | 0    | true
-        true     | '{"schema_version":1,"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[]}]}'             | 1    | true
-        false    | '{"schema_version":1,"orders":[]}'                                                                                                    | 0    | false
+        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[]}'                                              | 0    | true
+        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}' | 1 | true
+        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"failed"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}' | 1 | false
+        false    | '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[]}'                                        | 0    | false
         true     | '{"schema_version":2,"orders":[]}'                                                                                                    | 0    | false
         true     | 'invalid'                                                                                                                             | 0    | false
     }
@@ -185,7 +226,7 @@ class AmazonLoadCooldown_UT extends Specification {
 
         then:
         orders.empty
-        service.enrichmentBlocked
+        !service.enrichmentBlocked
         readRecord().consecutive_count == 2
         readRecord().expires_at == start.plusSeconds(12600).toString()
 
@@ -215,7 +256,7 @@ class AmazonLoadCooldown_UT extends Specification {
         then:
         0 * fetcher._
         orders.empty
-        service.enrichmentBlocked
+        service.enrichmentBlocked == !enabled
         config.amazonEnabled == enabled
         existing ? Arrays.equals(before, Files.readAllBytes(cooldown().path)) : !Files.exists(cooldown().path)
 
@@ -235,7 +276,7 @@ class AmazonLoadCooldown_UT extends Specification {
         def runner = Mock(ProcessRunner)
         def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner),
             cooldown(start.plusSeconds(3600)))
-        String payload = '{"schema_version":1,"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[]}]}'
+        String payload = '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}'
 
         when:
         def orders = service.getOrders()
@@ -244,7 +285,7 @@ class AmazonLoadCooldown_UT extends Specification {
         1 * runner.run({ it.contains('--transaction-evidence') }, _, _) >> new ProcessResult(
             failed ? ProcessResult.Status.NON_ZERO_EXIT : ProcessResult.Status.SUCCESS, failed ? 4 : 0, payload, '')
         orders*.orderId == (failed ? [] : ['fixture'])
-        service.enrichmentBlocked == failed
+        !service.enrichmentBlocked
         existing ? Arrays.equals(before, Files.readAllBytes(path)) : !Files.exists(path)
 
         where:
@@ -279,9 +320,55 @@ class AmazonLoadCooldown_UT extends Specification {
         0 * otherRunner.run(_, _, _)
         orders.empty
         staleOrders.empty
-        first.enrichmentBlocked
-        stale.enrichmentBlocked
+        !first.enrichmentBlocked
+        !stale.enrichmentBlocked
         readRecord().consecutive_count == 2
         Arrays.equals(afterFailure, Files.readAllBytes(cooldown().path))
+    }
+
+    def 'independent outcomes publish successful parts and replay failed parts'() {
+        given:
+        def fixed = Clock.fixed(start, ZoneOffset.UTC)
+        def id = '113-1234567-1234567'
+        def cachedOrder = new com.ynab.budgetassistant.model.AmazonOrder(orderId:id, orderDate:'2026-12-13', totalAmount:-10G,
+            items:[new com.ynab.budgetassistant.model.AmazonOrderItem(title:'cached', quantity:1)])
+        def oldEvent = [key:'old-charge',order_id:id,date:'2026-12-13',signed_cents:-1000,complete:true,currency:'USD',payment_identity:'fixture']
+        new AmazonRetrievalCache(config, fixed).assemble([python:[cachedOrder]], [oldEvent], true, [:], ['python'] as Set, true)
+        def event = oldEvent + [key:'new-charge', date:'2026-12-14']
+        def row = [order_number:id, order_placed_date:ordersSuccess ? '2026-12-13' : null,
+            grand_total:ordersSuccess ? 10 : null, items:ordersSuccess ? [[title:'live',quantity:1]] : [],
+            financial_evidence:[:], payment_events:paymentsSuccess ? [event] : []]
+        String payload = new ObjectMapper().writeValueAsString([schema_version:2,
+            outcomes:[orders:ordersSuccess ? 'success' : 'failed', payments:paymentsSuccess ? 'success' : 'failed'],
+            cancellations:[], orders:ordersSuccess || paymentsSuccess ? [row] : []])
+        def runner = Mock(ProcessRunner)
+        def later = Clock.fixed(start.plusSeconds(60), ZoneOffset.UTC)
+        def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner), new AmazonLoadCooldown(config, later), later)
+
+        when:
+        def result = service.getOrders()
+
+        then:
+        1 * runner.run(_, _, _) >> new ProcessResult(namedFailure ? ProcessResult.Status.NON_ZERO_EXIT : ProcessResult.Status.SUCCESS,
+            namedFailure ? 4 : 0, payload, '')
+        !service.enrichmentBlocked
+        result.find { it.orderDate }.items*.title == [ordersSuccess ? 'live' : 'cached']
+        result.collectMany { it.paymentEvents }*.key.toSet() == (paymentsSuccess ? ['old-charge','new-charge'] as Set : ['old-charge'] as Set)
+        Files.exists(cooldown().path) == namedFailure
+
+        when:
+        def persisted = new AmazonRetrievalCache(config, later).assemble([:], [], false, [:], ['python'] as Set, false)
+
+        then:
+        persisted.find { it.orderDate }.items*.title == [ordersSuccess ? 'live' : 'cached']
+        persisted.collectMany { it.paymentEvents }*.key.toSet() == (paymentsSuccess ? ['old-charge','new-charge'] as Set : ['old-charge'] as Set)
+
+        where:
+        ordersSuccess | paymentsSuccess | namedFailure
+        true          | true            | false
+        true          | false           | false
+        false         | true            | false
+        false         | false           | false
+        true          | false           | true
     }
 }
