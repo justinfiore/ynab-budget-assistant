@@ -21,6 +21,24 @@ class AmazonCacheFile_UT extends Specification {
         [source_date:date, observed_at:observed, payload:payload]
     }
 
+    def 'empty observations do not create a cache but pruning persists an empty existing cache'() {
+        given:
+        Path path = directory.toPath().resolve('orders.json')
+        def expired = record('2026-11-01', '2026-11-01T12:00:00Z')
+        def current = record('2026-12-09', '2026-12-10T12:00:00Z')
+
+        expect:
+        store('2026-12-10').assemble(null, false).isEmpty()
+        store('2026-12-10').assemble([:], false).isEmpty()
+        store('2026-12-10').assemble([old:expired], false).isEmpty()
+        !Files.exists(path)
+        store('2026-12-10').assemble([id:current], false).containsKey('id')
+        Files.exists(path)
+        store('2026-12-20').assemble(null, false).isEmpty()
+        Files.exists(path)
+        new com.fasterxml.jackson.databind.ObjectMapper().readValue(path.toFile(), Map).records == [:]
+    }
+
     def 'source dates expire at the UTC calendar boundary despite repeated observations'() {
         given:
         def first = record('2026-12-01', '2026-12-01T12:00:00Z')

@@ -12,7 +12,7 @@ class AmazonService_SourceSelection_UT extends Specification {
         given:
         File csv = new File(tempDir, 'orders.csv')
         csv.text = 'Order ID,Order Date,Title,Price,Quantity\ncsv,2026-08-01,CSV item,3.00,1\n'
-        def config = new Configuration(amazonCsvFilePath: csv.path)
+        def config = new Configuration(amazonCsvFilePath: csv.path, amazonJournalFile: new File(tempDir, 'journal.json').path)
         def fetcher = Mock(AmazonOrderFetcher)
 
         when:
@@ -29,7 +29,7 @@ class AmazonService_SourceSelection_UT extends Specification {
         csv.text = 'Order ID,Order Date,Title,Price,Quantity\ncsv,2026-08-01,CSV item,3.00,1\n'
 
         expect:
-        new AmazonService(new Configuration(amazonCsvFilePath: csv.path)).getOrders()*.orderId == ['csv']
+        new AmazonService(new Configuration(amazonCsvFilePath: csv.path, amazonJournalFile: new File(tempDir, 'journal.json').path)).getOrders()*.orderId == ['csv']
     }
 
     def "selects the email implementation by default"() {
@@ -53,7 +53,7 @@ class AmazonService_SourceSelection_UT extends Specification {
         def fetcher = Stub(AmazonOrderFetcher) { fetchOrders() >> [] }
 
         expect:
-        new AmazonService(new Configuration(amazonCsvFilePath: csv.path), fetcher).getOrders().empty
+        new AmazonService(new Configuration(amazonCsvFilePath: csv.path, amazonJournalFile: new File(tempDir, 'journal.json').path), fetcher).getOrders().empty
     }
 
     private static AmazonOrderFetcher selected(AmazonService service) {

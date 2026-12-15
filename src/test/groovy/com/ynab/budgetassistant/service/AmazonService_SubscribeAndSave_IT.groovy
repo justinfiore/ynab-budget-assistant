@@ -18,7 +18,7 @@ class AmazonService_SubscribeAndSave_IT extends Specification {
     AmazonService amazonService
     
     def setup() {
-        config = new Configuration()
+        config = new Configuration(amazonJournalFile: new File(tempDir, 'journal.json').path)
         amazonService = new AmazonService(config)
     }
     

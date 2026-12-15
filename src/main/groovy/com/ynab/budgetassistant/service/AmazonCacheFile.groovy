@@ -52,7 +52,7 @@ class AmazonCacheFile {
                 held.withCloseable {
                     Map old = read()
                     Map result = merge(old, incoming, invalidated)
-                    if (result != old || (incoming != null && Files.notExists(path, LinkOption.NOFOLLOW_LINKS))) {
+                    if (result != old) {
                         byte[] data = JSON.writeValueAsBytes([version:1, scope:scope, records:result])
                         if (data.length > LIMIT) throw new IllegalStateException('Cache size limit')
                         ProtectedJournal.atomic(path, data)
