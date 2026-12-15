@@ -26,7 +26,7 @@ class ConfigSchema {
     ]
     static final Map LEGACY = [ynab:[api_key:String, budget_id:String, account_id:String, base_url:String],
         app:[processed_transactions_file:String, log_level:String, dry_run:Boolean, look_back_days:Number]] + RETAILERS
-    static final Map VERSION_TWO = [schema_version:Number, budget:[ynab:LEGACY.ynab],
+    static final Map VERSION_TWO = [schema_version:Number, budget:[ynab:LEGACY.ynab + [api_key_file:String]],
         runtime:LEGACY.app + [amazon_fingerprint_credentials_file:String, require_existing_processed_transactions_file:Boolean], retailers:RETAILERS]
 
     static Map parse(String text, String path) {
@@ -91,7 +91,10 @@ class ConfigSchema {
         if (config.runtime.require_existing_processed_transactions_file == true && !config.runtime.processed_transactions_file?.trim()) {
             throw new IllegalArgumentException('Migrated processed state path is required')
         }
-        if (!config.budget.ynab.api_key || !config.budget.ynab.budget_id) throw new IllegalArgumentException('Configuration requires budget.ynab.api_key and budget.ynab.budget_id')
+        if ((!config.budget.ynab.api_key && !config.budget.ynab.api_key_file) ||
+            (config.budget.ynab.api_key && config.budget.ynab.api_key_file) || !config.budget.ynab.budget_id) {
+            throw new IllegalArgumentException('Configuration requires exactly one YNAB API key or key file and a budget ID')
+        }
     }
 
     static void validateKeys(Map values, Map schema, String prefix) {

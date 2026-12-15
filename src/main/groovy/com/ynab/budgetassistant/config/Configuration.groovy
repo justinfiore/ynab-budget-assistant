@@ -92,16 +92,12 @@ class Configuration {
         try {
             def config = ConfigSchema.load(configFile)
             
-            if (!config.budget.ynab?.api_key) {
-                throw new IllegalStateException("Missing required configuration: ynab.api_key")
-            }
-            
             if (!config.budget.ynab?.budget_id) {
                 throw new IllegalStateException("Missing required configuration: ynab.budget_id")
             }
             
             // YNAB Configuration
-            this.ynabApiKey = config.budget.ynab.api_key
+            this.ynabApiKey = config.budget.ynab.api_key_file ? readApiKey(config.budget.ynab.api_key_file) : config.budget.ynab.api_key
             this.ynabBudgetId = config.budget.ynab.budget_id
             this.ynabBaseUrl = config.budget.ynab.base_url ?: this.ynabBaseUrl
             
@@ -294,6 +290,18 @@ class Configuration {
         if (!location.name.endsWith('.jar')) return null
         def helper = new File(location.parentFile.parentFile, 'bin/walmart-helper' + (System.getProperty('os.name').startsWith('Windows') ? '.exe' : ''))
         return helper.isFile() ? helper.absolutePath : null
+    }
+
+    private static String readApiKey(String value) {
+        def path = Paths.get(resolvePath(value))
+        if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) ||
+            Files.size(path) > 8192 || Files.getPosixFilePermissions(path) != PosixFilePermissions.fromString('rw-------') ||
+            Files.getOwner(path) != Files.getOwner(Paths.get(System.getProperty('user.home')))) {
+            throw new IllegalStateException('YNAB API key file must be an owner-only regular file')
+        }
+        String key = Files.readString(path).trim()
+        if (!key || key.any { Character.isISOControl((char) it) }) throw new IllegalStateException('Invalid YNAB API key file')
+        return key
     }
 
     private static String resolvePath(def value) {

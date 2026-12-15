@@ -3,9 +3,10 @@
 script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$script_dir" || exit 1
 umask 077
-if [ -f "$HOME/.amazon.conf" ]; then
+amazon_env_file="${AMAZON_ENV_FILE:-$HOME/.amazon.conf}"
+if [ -f "$amazon_env_file" ]; then
   set -a
-  source "$HOME/.amazon.conf"
+  source "$amazon_env_file"
   set +a
 fi
 unset AMAZON_OTP_SECRET_KEY

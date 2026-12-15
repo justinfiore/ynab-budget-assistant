@@ -114,6 +114,38 @@ class Configuration_UT extends Specification {
         !config.isValid()
     }
 
+    def "YNAB key file loads only when protected and exclusive"() {
+        given:
+        File key = new File(tempDir, 'key')
+        key.text = 'fixture-token\n'
+        java.nio.file.Files.setPosixFilePermissions(key.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString('rw-------'))
+        File config = new File(tempDir, 'config.yml')
+        def yaml = new org.yaml.snakeyaml.Yaml()
+        def data = [schema_version:2, budget:[ynab:[api_key_file:key.path, budget_id:'budget']],
+                    runtime:[:], retailers:[amazon:[:], walmart:[:], sheetz:[:]]]
+        config.text = yaml.dump(data)
+
+        expect:
+        def loaded = new Configuration()
+        loaded.loadConfiguration(config)
+        loaded.ynabApiKey == 'fixture-token'
+
+        when:
+        data.budget.ynab.api_key = 'another'
+        config.text = yaml.dump(data)
+        new Configuration().loadConfiguration(config)
+        then:
+        thrown(Exception)
+
+        when:
+        data.budget.ynab.remove('api_key')
+        config.text = yaml.dump(data)
+        java.nio.file.Files.setPosixFilePermissions(key.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString('rw-r--r--'))
+        new Configuration().loadConfiguration(config)
+        then:
+        thrown(Exception)
+    }
+
     private static void asVersionTwo(File file) {
         Map old = new org.yaml.snakeyaml.Yaml().load(file.text)
         file.text = new org.yaml.snakeyaml.Yaml().dump([schema_version:2, budget:[ynab:old.ynab], runtime:old.app ?: [:],
