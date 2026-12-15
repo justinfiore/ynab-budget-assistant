@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.ynab.budgetassistant.config.Configuration
 import com.ynab.budgetassistant.service.YNABService
 import com.ynab.budgetassistant.service.AmazonService
+import com.ynab.budgetassistant.service.AmazonCacheDisposal
 import com.ynab.budgetassistant.service.WalmartService
 import com.ynab.budgetassistant.service.AmazonTransactionMatcher
 import com.ynab.budgetassistant.service.TransactionProcessor
@@ -119,7 +120,8 @@ class BudgetAssistant {
                                       AmazonTransactionMatcher matcher,
                                       TransactionProcessor processor,
                                       Configuration config) {
-        
+        AmazonCacheDisposal.disposeIfDisabled(config)
+
         logger.info("Fetching YNAB transactions...")
         def ynabTransactions = ynabService.getTransactions() ?: []
         logger.info("Found ${ynabTransactions.size()} YNAB transactions")

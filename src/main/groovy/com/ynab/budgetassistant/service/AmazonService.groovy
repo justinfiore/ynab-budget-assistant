@@ -5,6 +5,7 @@ import com.ynab.budgetassistant.model.AmazonOrder
 import com.ynab.budgetassistant.model.AmazonOrderItem
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.time.Clock
 
 /**
  * Service class for handling Amazon order data
@@ -16,28 +17,33 @@ class AmazonService {
     private final Configuration config
     private final AmazonOrderFetcher orderFetcher
     private final AmazonLoadCooldown cooldown
+    private final Clock clock
     boolean enrichmentBlocked
+    private boolean cacheOnly
+    private boolean csvQualified
     
     AmazonService(Configuration config) {
         this(config, selectOrderFetcher(config))
     }
 
-    AmazonService(Configuration config, AmazonOrderFetcher orderFetcher, AmazonLoadCooldown cooldown = new AmazonLoadCooldown(config)) {
+    AmazonService(Configuration config, AmazonOrderFetcher orderFetcher, AmazonLoadCooldown cooldown = new AmazonLoadCooldown(config), Clock clock = Clock.systemUTC()) {
         this.config = config
         this.orderFetcher = orderFetcher
         this.cooldown = cooldown
+        this.clock = clock
     }
 
     boolean shouldSkipAmazon() {
-        enrichmentBlocked = !config.amazonEnabled || cooldown.shouldSkip()
+        if (cooldown.state != AmazonLoadCooldown.State.READY) cooldown.shouldSkip()
+        enrichmentBlocked = !config.amazonEnabled || cooldown.state == AmazonLoadCooldown.State.UNSAFE ||
+            (cooldown.state == AmazonLoadCooldown.State.ACTIVE && !config.amazonCacheEnabled)
         enrichmentBlocked
     }
 
-    private void recordLoadResult(PythonAmazonOrderFetcher fetcher) {
+    private void recordLoadResult(PythonAmazonOrderFetcher fetcher, AmazonRetrievalResult result) {
         if (fetcher.transactionLoadFailure) {
-            enrichmentBlocked = true
             cooldown.failed()
-        } else if (fetcher.successfulEnvelope && config.isAmazonTransactionEvidenceEnabled()) {
+        } else if (result.paymentsStatus == 'success') {
             cooldown.recovered()
         }
     }
@@ -51,64 +57,107 @@ class AmazonService {
         if (shouldSkipAmazon()) return []
         enrichmentBlocked = true
         List<AmazonOrder> orders = []
-        cooldown.locked {
+        cooldown.locked({
             enrichmentBlocked = false
-            orders = fetchOrders()
-        }
+            cacheOnly = cooldown.state == AmazonLoadCooldown.State.ACTIVE
+            orders = fetchOrders(cacheOnly)
+        }, config.amazonCacheEnabled)
         orders
     }
 
-    private List<AmazonOrder> fetchOrders() {
+    private List<AmazonOrder> fetchOrders(boolean replayOnly) {
         List<AmazonOrder> allOrders = []
-        
-        // Check if CSV file path is configured
+        Map<String, List<AmazonOrder>> qualifiedOrders = [:]
+        List<Map> liveEvents = []
+        Map<String, String> cancelledOrders = [:]
+        boolean paymentsSucceeded = false
+        boolean ordersSucceeded = false
+        boolean stopFetching = false
+        Set<String> enabledSources = [] as Set
         boolean hasCsvConfig = config.amazonCsvFilePath
-        
-        if (!orderFetcher && !hasCsvConfig) {
+        if (orderFetcher instanceof PythonAmazonOrderFetcher) enabledSources << 'python'
+        else if (orderFetcher) enabledSources << 'email'
+        if (hasCsvConfig) enabledSources << 'csv'
+        if (config.amazonRefundEmailEvidenceEnabled) enabledSources << 'email'
+
+        if (!replayOnly && !orderFetcher && !hasCsvConfig) {
             throw new IllegalStateException(
                 "Neither a configured Amazon order fetcher nor CSV file path is available."
             )
         }
-        
-        if (orderFetcher) {
+
+        if (!replayOnly && orderFetcher) {
             logger.info("Attempting to fetch Amazon orders using ${orderFetcher.class.simpleName}...")
-            List<AmazonOrder> fetchedOrders = orderFetcher.fetchOrders()
-            if (orderFetcher instanceof PythonAmazonOrderFetcher) recordLoadResult(orderFetcher)
-            if (enrichmentBlocked) return []
-            
-            if (fetchedOrders) {
-                logger.info("Successfully fetched ${fetchedOrders.size()} orders using ${orderFetcher.class.simpleName}")
-                allOrders.addAll(fetchedOrders)
+            if (orderFetcher instanceof PythonAmazonOrderFetcher) {
+                AmazonRetrievalResult result = orderFetcher.fetchOutcomes()
+                logger.info('Amazon source outcomes: source=python orders={} payments={}', result.ordersStatus, result.paymentsStatus)
+                cancelledOrders.putAll(result.cancellations)
+                recordLoadResult(orderFetcher, result)
+                stopFetching = orderFetcher.transactionLoadFailure
+                ordersSucceeded = result.ordersStatus == 'success'
+                paymentsSucceeded = result.paymentsStatus == 'success'
+                if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
+                if (ordersSucceeded) {
+                    List<AmazonOrder> fetched = result.records.findAll { it.orderDate && it.knownTotalAmount != null }
+                    fetched.each { it.paymentEvents = [] }
+                    qualifiedOrders.python = fetched
+                }
             } else {
-                logger.warn("No orders found using ${orderFetcher.class.simpleName}")
+                List<AmazonOrder> fetched = orderFetcher.fetchOrders()
+                logger.info('Amazon source outcome: source=email orders={}', orderFetcher instanceof EmailAmazonOrderFetcher && orderFetcher.retrievalQualified ? 'success' : 'unqualified')
+                if (orderFetcher instanceof EmailAmazonOrderFetcher && orderFetcher.retrievalQualified) qualifiedOrders.email = fetched
+                else allOrders.addAll(fetched)
             }
         }
-        
-        // Try CSV file if configured
-        if (hasCsvConfig) {
+
+        if (!replayOnly && !stopFetching && hasCsvConfig) {
             logger.info("Loading orders from CSV file: ${config.amazonCsvFilePath}")
             List<AmazonOrder> csvOrders = getOrdersFromCsv()
-            allOrders.addAll(csvOrders)
+            logger.info('Amazon source outcome: source=csv orders={}', csvQualified ? 'success' : 'unqualified')
+            if (csvQualified) qualifiedOrders.csv = csvOrders
+            else allOrders.addAll(csvOrders)
         }
 
-        if (config.isAmazonTransactionEvidenceEnabled() && !(orderFetcher instanceof PythonAmazonOrderFetcher)) {
+        if (!replayOnly && !stopFetching && config.isAmazonTransactionEvidenceEnabled() && !(orderFetcher instanceof PythonAmazonOrderFetcher)) {
             try {
                 def evidenceFetcher = new PythonAmazonOrderFetcher(config)
-                List<AmazonOrder> evidence = evidenceFetcher.fetchOrders()
-                recordLoadResult(evidenceFetcher)
-                if (enrichmentBlocked) return []
-                // Keep the selected purchase source; payment events/details are supplemental evidence.
-                evidence.each { extra ->
-                    def originals = allOrders.findAll { !it.isReturn && it.orderId == extra.orderId }
-                    if (originals) originals[0].paymentEvents = extra.paymentEvents
-                    else allOrders << new AmazonOrder(orderId:extra.orderId,paymentEvents:extra.paymentEvents)
-                }
+                AmazonRetrievalResult result = evidenceFetcher.fetchOutcomes()
+                cancelledOrders.putAll(result.cancellations)
+                recordLoadResult(evidenceFetcher, result)
+                stopFetching = evidenceFetcher.transactionLoadFailure
+                paymentsSucceeded = result.paymentsStatus == 'success'
+                if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
             } catch (Exception ignored) { logger.warn('Supplemental Amazon payment evidence unavailable; category writes require independent association') }
         }
-        if (enrichmentBlocked) return []
-        if (config.amazonRefundEmailEvidenceEnabled && !(orderFetcher instanceof EmailAmazonOrderFetcher)) {
-            try { allOrders.addAll(new EmailAmazonOrderFetcher(config).fetchOrders().findAll { it.isReturn }) }
+        if (!replayOnly && !stopFetching && config.amazonRefundEmailEvidenceEnabled && !(orderFetcher instanceof EmailAmazonOrderFetcher)) {
+            try {
+                def email = new EmailAmazonOrderFetcher(config)
+                def refunds = email.fetchOrders().findAll { it.isReturn }
+                if (email.retrievalQualified) qualifiedOrders.email = refunds
+                else allOrders.addAll(refunds)
+            }
             catch (Exception ignored) { logger.warn('Supplemental refund email unavailable; no inferred refund item amounts') }
+        }
+
+        if (config.amazonCacheEnabled) {
+            allOrders = new AmazonRetrievalCache(config, clock).assemble(qualifiedOrders, liveEvents, paymentsSucceeded,
+                cancelledOrders, enabledSources, ordersSucceeded && paymentsSucceeded, allOrders)
+        } else {
+            allOrders.addAll(qualifiedOrders.values().flatten() as List<AmazonOrder>)
+            liveEvents.groupBy { it.order_id }.each { id, events -> allOrders << new AmazonOrder(orderId:id, paymentEvents:events) }
+        }
+        allOrders = allOrders.collectMany { order ->
+            if (order.isReturn || !cancelledOrders.containsKey(order.orderId)) return [order]
+            if (!order.paymentEvents) return []
+            List<Map> events = order.paymentEvents.collect { event ->
+                Map copy = new LinkedHashMap(event)
+                if (copy.signed_cents instanceof Number && copy.signed_cents < 0) {
+                    copy.competition_only = true
+                    copy.competition_reason = 'cancelled_order'
+                }
+                copy
+            }
+            [new AmazonOrder(orderId:order.orderId, paymentEvents:events)]
         }
         
         logger.info("Total orders loaded: ${allOrders.size()}")
@@ -116,7 +165,7 @@ class AmazonService {
     }
 
     boolean isLoginRequired() {
-        orderFetcher instanceof PythonAmazonOrderFetcher && orderFetcher.isLoginRequired()
+        !cacheOnly && orderFetcher instanceof PythonAmazonOrderFetcher && orderFetcher.isLoginRequired()
     }
 
     private static AmazonOrderFetcher selectOrderFetcher(Configuration config) {
@@ -132,6 +181,7 @@ class AmazonService {
      * Amazon.com -> Your Account -> Your Orders -> Download order reports
      */
     private List<AmazonOrder> getOrdersFromCsv() {
+        csvQualified = false
         try {
             File csvFile = new File(config.amazonCsvFilePath)
             if (!csvFile.exists()) {
@@ -142,17 +192,21 @@ class AmazonService {
             
             List<AmazonOrder> orders = []
             Map<String, AmazonOrder> orderMap = [:]
+            csvQualified = true
+            boolean headerSeen = false
             
             // Read CSV file
             csvFile.eachLine { line, lineNumber ->
                 if (lineNumber == 1) {
-                    // Skip header row
+                    headerSeen = parseCsvLine(line)*.trim() == ['Order ID','Order Date','Title','Price','Quantity']
+                    if (!headerSeen) csvQualified = false
                     return
                 }
                 
                 def fields = parseCsvLine(line)
                 if (fields.size() < 5) {
-                    logger.warn("Skipping invalid line ${lineNumber}: ${line}")
+                    csvQualified = false
+                    logger.warn("Skipping invalid CSV line ${lineNumber}")
                     return
                 }
                 
@@ -164,8 +218,15 @@ class AmazonService {
                     String quantityStr = fields[4]?.trim()
                     
                     if (!orderId || !orderDate) {
+                        csvQualified = false
                         return
                     }
+                    try {
+                        java.time.LocalDate.parse(orderDate)
+                        if (!(priceStr ==~ /-?\$?\d+(?:,\d{3})*(?:\.\d{1,2})?(?: USD)?/)) throw new IllegalArgumentException('price')
+                        if (!quantityStr || Integer.parseInt(quantityStr) <= 0) throw new IllegalArgumentException('quantity')
+                        if (orderMap[orderId] && orderMap[orderId].orderDate != orderDate) throw new IllegalArgumentException('date')
+                    } catch (Exception ignored) { csvQualified = false }
                     
                     // Parse price and quantity
                     BigDecimal price = parsePrice(priceStr)
@@ -192,14 +253,17 @@ class AmazonService {
                     order.totalAmount += item.getTotalPrice()
                     
                 } catch (Exception e) {
-                    logger.warn("Error parsing line ${lineNumber}: ${line}", e)
+                    csvQualified = false
+                    logger.warn("Error parsing CSV line ${lineNumber}")
                 }
             }
+            csvQualified = csvQualified && headerSeen
             
             logger.info("Successfully loaded ${orders.size()} Amazon orders from CSV")
             return orders
             
         } catch (Exception e) {
+            csvQualified = false
             logger.error("Error loading Amazon orders from CSV", e)
             return []
         }

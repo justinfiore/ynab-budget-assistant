@@ -116,12 +116,13 @@ class AmazonService_UT extends Specification {
         GroovyMock(PythonAmazonOrderFetcher,global:true)
         def original = new AmazonOrder(orderId:'113-8849250-2919462',totalAmount:20G)
         def purchaseSource = Stub(AmazonOrderFetcher) { fetchOrders() >> [original] }
+        def event = [key:'event',order_id:original.orderId,date:'2026-12-09',signed_cents:-2000]
         def supplemental = Stub(PythonAmazonOrderFetcher) {
-            fetchOrders() >> [new AmazonOrder(orderId:original.orderId,totalAmount:999G,
-                financialEvidence:[complete:true],paymentEvents:[[key:'event']])]
+            fetchOutcomes() >> new AmazonRetrievalResult('success', 'success', [new AmazonOrder(orderId:original.orderId,totalAmount:999G,
+                financialEvidence:[complete:true],paymentEvents:[event])])
         }
         def config = new Configuration(amazonPythonExecutable:'dormant-python',amazonPythonConfigPath:'dormant-session',
-            amazonTransactionEvidenceEnabled:enabled)
+            amazonTransactionEvidenceEnabled:enabled,amazonJournalFile:new File(tempFolder, 'journal.json').path)
 
         when:
         def result = new AmazonService(config,purchaseSource).getOrders()
@@ -131,10 +132,39 @@ class AmazonService_UT extends Specification {
         result.size() == 1
         result[0].totalAmount == 20G
         !result[0].financialEvidence
-        result[0].paymentEvents == (enabled ? [[key:'event']] : [])
+        result[0].paymentEvents == (enabled ? [event] : [])
 
         where:
         enabled << [false,true]
+    }
+
+    def 'CSV replay requires qualified source dates prices quantities and header'() {
+        given:
+        csvFile.text = header + '\n' + row
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-12-14T12:00:00Z'), java.time.ZoneOffset.UTC)
+        def config = new Configuration(amazonCsvFilePath:csvFile.path,
+            amazonJournalFile:new File(tempFolder, 'journal.json').path)
+        def first = new AmazonService(config, null, new AmazonLoadCooldown(config, clock), clock)
+
+        when:
+        def live = first.getOrders()
+        new AmazonLoadCooldown(config, clock).failed()
+        csvFile.delete()
+        def replay = new AmazonService(config, null, new AmazonLoadCooldown(config, clock), clock).getOrders()
+
+        then:
+        live.size() == 1
+        replay*.orderId == (qualified ? ['order'] : [])
+        if (qualified) assert replay[0].totalAmount == 24.68G
+
+        where:
+        header                                      | row                                  | qualified
+        'Order ID,Order Date,Title,Price,Quantity'    | 'order,2026-12-12,Widget,12.34,2'      | true
+        'Order ID,Order Date,Title,Price,Quantity'    | 'order,not-a-date,Widget,12.34,2'      | false
+        'Order ID,Order Date,Title,Price,Quantity'    | 'order,2026-12-12,Widget,unknown,2'    | false
+        'Order ID,Order Date,Title,Price,Quantity'    | 'order,2026-12-12,Widget,12.34,'       | false
+        'Order ID,Order Date,Title,Price,Quantity'    | 'order,2026-12-12,Widget,12.34,0'      | false
+        'unrecognized header'                       | 'order,2026-12-12,Widget,12.34,2'      | false
     }
 
     // Helper method to create a test CSV file

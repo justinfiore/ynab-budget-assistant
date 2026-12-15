@@ -53,6 +53,7 @@ class AmazonAllocation {
 
     static Map plan(AmazonOrder order, Map event, List<Map> events, Map decisions) {
         boolean refund = event.signed_cents > 0
+        if (!refund && order.cachePaymentCoverage == false) return [eligible:false,reason:'incomplete_cached_payment_coverage']
         Map evidence = refund ? event.refund_evidence ?: [:] : order.financialEvidence
         if (refund && !evidence.items) return [eligible:false,reason:'refund_items_unknown']
         Map calculated = costs(evidence)

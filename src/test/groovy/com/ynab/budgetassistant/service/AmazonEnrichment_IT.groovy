@@ -105,6 +105,236 @@ class AmazonEnrichment_IT extends Specification {
         }
     }
 
+    def 'delayed bank arrival uses cached evidence during cooldown in #mode mode with dry run #dry'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def firstClock = java.time.Clock.fixed(start, java.time.ZoneOffset.UTC)
+        def laterClock = java.time.Clock.fixed(start.plusSeconds(3 * 86400), java.time.ZoneOffset.UTC)
+        config.amazonOrderFetcher = 'python'
+        config.amazonPythonConfigPath = 'fixture-session'
+        config.amazonEnrichment = mode
+        def order = AmazonFixture.order()
+        order.financialEvidence.purchase_eligible = true
+        order.paymentEvents = [AmazonFixture.event()]
+        def fetcher = Stub(PythonAmazonOrderFetcher) {
+            fetchOutcomes() >> new AmazonRetrievalResult('success', 'success', [order])
+        }
+        def first = new AmazonService(config, fetcher, new AmazonLoadCooldown(config, firstClock), firstClock)
+        assert first.getOrders().size() == 1
+        def laterCooldown = new AmazonLoadCooldown(config, laterClock)
+        laterCooldown.failed()
+        byte[] cooldownBytes = Files.readAllBytes(laterCooldown.path)
+        def forbidden = Mock(PythonAmazonOrderFetcher)
+        def restarted = new AmazonService(config, forbidden, new AmazonLoadCooldown(config, laterClock), laterClock)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        List stateFiles = ['', '.orders-cache.json', '.payments-cache.json', '.load-cooldown'].collect {
+            java.nio.file.Path.of(config.amazonJournalFile + it)
+        }
+        Map originalBytes = stateFiles.collectEntries { [(it):Files.readAllBytes(it)] }
+        config.dryRun = dry
+
+        when:
+        def replayed = restarted.getOrders()
+        def result = new AmazonEnrichment(config).process([transaction('tx')], replayed, ynab, dry)
+
+        then:
+        0 * forbidden.fetchOutcomes()
+        !restarted.enrichmentBlocked
+        replayed[0].cachePaymentCoverage == true
+        result.updated == (dry ? 0 : 1)
+        writes.size() == (dry ? 0 : 1)
+        Map changes = dry ? result.preview.find { it.changes }.changes : writes[0]
+        changes.memo.endsWith(AmazonFixture.URL)
+        if (mode == 'item_categories') {
+            assert changes.subtransactions*.amount == [-21670L, -43330L]
+            assert changes.subtransactions*.category_id == ['e', 'pets']
+        } else {
+            assert changes.keySet() == ['memo'] as Set
+        }
+        if (dry) assert originalBytes.every { path, bytes -> Arrays.equals(bytes, Files.readAllBytes(path)) }
+        Arrays.equals(cooldownBytes, Files.readAllBytes(laterCooldown.path))
+
+        where:
+        mode              | dry
+        'memo_only'       | false
+        'item_categories' | false
+        'memo_only'       | true
+        'item_categories' | true
+    }
+
+    def 'cooldown replay preserves distinct refund categories without resolving equal-value ambiguity'() {
+        given:
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-23T12:00:00Z'), java.time.ZoneOffset.UTC)
+        def seed = java.time.Clock.offset(clock, java.time.Duration.ofDays(-3))
+        config.amazonOrderFetcher = 'python'
+        config.amazonRefundEmailEvidenceEnabled = true
+        long secondCents = ambiguous ? 1000L : 2000L
+        def notices = [1000L, secondCents].withIndex().collect { cents, index ->
+            new AmazonOrder(orderId:'RETURN-' + AmazonFixture.ID, orderDate:'2026-11-20',
+                totalAmount:BigDecimal.valueOf(cents, 2), isReturn:true, sourceOccurrence:'refund-' + index,
+                refundEvidence:[version:1, source:'email', currency:'USD', complete:true,
+                    date:'2026-11-20', full_total_cents:cents, final_net:true, adjustments_distinct:true,
+                    items:[[itemId:'refunded-item', productId:index == 0 ? 'cable' : 'pet',
+                        title:index == 0 ? 'Cable' : 'Pet food', cents:cents]], adjustments:[]])
+        }
+        new AmazonRetrievalCache(config, seed).assemble([python:[AmazonFixture.order()], email:[notices[0], notices[0], notices[1]]],
+            [AmazonFixture.event(1000L, 'refund-one'), AmazonFixture.event(secondCents, 'refund-two')],
+            true, [:], ['python','email'] as Set, true)
+        def cooldown = new AmazonLoadCooldown(config, clock)
+        cooldown.failed()
+        def forbidden = Mock(PythonAmazonOrderFetcher)
+        remote.one = AmazonEnrichment.snapshot(AmazonFixture.transaction('one', 10000L))
+        remote.two = AmazonEnrichment.snapshot(AmazonFixture.transaction('two', secondCents * 10L))
+
+        when:
+        def replay = new AmazonService(config, forbidden, cooldown, clock).getOrders()
+        new AmazonEnrichment(config).process([transaction('one'), transaction('two')], replay, ynab, false)
+
+        then:
+        0 * forbidden.fetchOutcomes()
+        replay.count { it.isReturn } == 2
+        writes.size() == (ambiguous ? 0 : 2)
+        if (!ambiguous) {
+            assert remote.one.category_id == 'e'
+            assert remote.two.category_id == 'pets'
+        }
+
+        where:
+        ambiguous << [false, true]
+    }
+
+    def 'cached order-only allocation survives disabled payment evidence only within purchase lookback'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long offset -> java.time.Clock.fixed(start.plusSeconds(offset * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.amazonTransactionEvidenceEnabled = false
+        config.lookBackDays = 1
+        new AmazonRetrievalCache(config, at(0)).assemble([python:[orderBased()]], [], false, [:], ['python'] as Set, false)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+
+        when:
+        def replay = new AmazonRetrievalCache(config, at(days)).assemble([:], [], false, [:], ['python'] as Set, false)
+        new AmazonEnrichment(config).process([transaction('tx')], replay, ynab, false)
+
+        then:
+        writes.size() == (days == 1 ? 1 : 0)
+        if (days == 1) assert writes[0].subtransactions*.amount == [-21670L, -43330L]
+
+        where:
+        days << [1, 2]
+    }
+
+    def 'retained charges and refunds age out of current lookback without being deleted'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long days -> java.time.Clock.fixed(start.plusSeconds(days * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.lookBackDays = 1
+        def order = orderBased()
+        new AmazonRetrievalCache(config, at(0)).assemble([python:[order]], [AmazonFixture.event(amount)], true, [:], ['python'] as Set, true)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction('tx', amount * 10L))
+
+        when:
+        def replay = new AmazonRetrievalCache(config, at(2)).assemble([:], [], false, [:], ['python'] as Set, false)
+        new AmazonEnrichment(config).process([transaction('tx')], replay, ynab, false)
+
+        then:
+        replay.size() == 1
+        replay[0].paymentEvents[0].competition_only == true
+        writes.empty
+
+        where:
+        amount << [-6500L, 1000L]
+    }
+
+    def 'a newer retained charge loses purchase authority when its original order expires'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long offset -> java.time.Clock.fixed(start.plusSeconds(offset * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.lookBackDays = 1
+        config.amazonCacheRetentionDays = 2
+        def charge = AmazonFixture.event() + [date:'2026-11-21']
+        new AmazonRetrievalCache(config, at(1)).assemble([python:[orderBased()]], [charge], true, [:], ['python'] as Set, true)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:'2026-11-22']
+
+        when:
+        def replay = new AmazonRetrievalCache(config, at(days)).assemble([:], [], false, [:], ['python'] as Set, false)
+        new AmazonEnrichment(config).process([transaction('tx')], replay, ynab, false)
+
+        then:
+        replay.size() == 1
+        replay[0].paymentEvents.size() == 1
+        replay[0].paymentEvents[0].complete == true
+        (replay[0].paymentEvents[0].competition_only == true) == (days == 2)
+        writes.size() == (days == 1 ? 1 : 0)
+
+        where:
+        days << [1, 2]
+    }
+
+    def 'cached evidence cannot bypass #control safeguards'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long days -> java.time.Clock.fixed(start.plusSeconds(days * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.amazonTransactionEvidenceEnabled = true
+        def order = orderBased()
+        def event = AmazonFixture.event()
+        new AmazonRetrievalCache(config, at(0)).assemble([python:[order]], [event], true, [:], ['python'] as Set, true)
+        if (control == 'mixed_age') new AmazonRetrievalCache(config, at(1)).assemble([:], [event], true, [:], ['python'] as Set, false)
+        if (control == 'expired_order') {
+            event = event + [key:'later-charge', date:'2026-11-23']
+            new AmazonRetrievalCache(config, at(3)).assemble([:], [event], true, [:], ['python'] as Set, false)
+        }
+        List replay = new AmazonRetrievalCache(config, at(control == 'expired_order' ? 10 : 3)).assemble([:], [], false, [:], ['python'] as Set, false)
+        def tx = AmazonFixture.transaction()
+        remote.tx = AmazonEnrichment.snapshot(tx)
+        if (control == 'human_edit') remote.tx += [memo:'Human changed this',approved:true,category_id:'e']
+        if (control == 'account_mismatch') tx.account_id = 'different-account'
+
+        when:
+        new AmazonEnrichment(config).process([tx], replay, ynab, false)
+
+        then:
+        writes.size() == (control == 'mixed_age' ? 1 : 0)
+        writes.every { !it.subtransactions && it.category_id == null }
+        if (control == 'human_edit') assert remote.tx.memo == 'Human changed this'
+
+        where:
+        control << ['mixed_age', 'expired_order', 'human_edit', 'account_mismatch']
+    }
+
+    def 'cached replay recovers an uncertain write without applying it twice'() {
+        given:
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-23T12:00:00Z'), java.time.ZoneOffset.UTC)
+        config.amazonOrderFetcher = 'python'
+        def seed = java.time.Clock.offset(clock, java.time.Duration.ofDays(-3))
+        def order = AmazonFixture.order()
+        order.financialEvidence.purchase_eligible = true
+        new AmazonRetrievalCache(config, seed).assemble([python:[order]], [AmazonFixture.event()], true, [:], ['python'] as Set, true)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        loseResponse = true
+        failReadback = true
+
+        when:
+        def evidence = new AmazonRetrievalCache(config, clock).assemble([:], [], false, [:], ['python'] as Set, false)
+        new AmazonEnrichment(config).process([transaction('tx')], evidence, ynab, false)
+
+        then:
+        thrown(IllegalStateException)
+        writes.size() == 1
+
+        when:
+        def reloaded = new AmazonRetrievalCache(config, clock).assemble([:], [], false, [:], ['python'] as Set, false)
+        new AmazonEnrichment(config).process([transaction('tx')], reloaded, ynab, false)
+
+        then:
+        writes.size() == 1
+        remote.tx.subtransactions*.amount == [-21670L, -43330L]
+    }
+
     def 'purchase #sign writes exact item splits and restarts without replay after a lost response'() {
         given:
         def order = AmazonFixture.order()

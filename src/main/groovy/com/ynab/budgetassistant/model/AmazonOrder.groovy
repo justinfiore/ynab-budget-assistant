@@ -20,6 +20,8 @@ class AmazonOrder {
     List<Map> paymentEvents = []
     Map refundEvidence = [:]
     String sourceOccurrence
+    // Null means live evidence follows the existing rules; replay must establish coverage explicitly.
+    Boolean cachePaymentCoverage
     
     AmazonOrder() {
         this.items = []
@@ -46,6 +48,10 @@ class AmazonOrder {
     
     BigDecimal getTotalAmount() {
         return totalAmount ?: 0
+    }
+
+    BigDecimal getKnownTotalAmount() {
+        return totalAmount
     }
     
     String getDisplayDate() {

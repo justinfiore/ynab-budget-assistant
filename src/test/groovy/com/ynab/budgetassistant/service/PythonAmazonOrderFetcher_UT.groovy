@@ -54,6 +54,56 @@ class PythonAmazonOrderFetcher_UT extends Specification {
                    ProcessResult.Status.OUTPUT_LIMIT_EXCEEDED, ProcessResult.Status.OUTPUT_READ_FAILED]
     }
 
+    def 'negotiated outcomes trust only qualified envelopes and the named partial exit'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = true
+        def runner = Mock(ProcessRunner)
+        def fetcher = new PythonAmazonOrderFetcher(config, runner)
+
+        when:
+        def result = fetcher.fetchOutcomes()
+
+        then:
+        1 * runner.run({ it.contains('--outcomes-v2') && it.contains('--transaction-evidence') }, _, _) >>
+            new ProcessResult(status, exitCode, payload, '')
+        result.ordersStatus == orders
+        result.paymentsStatus == payments
+        result.records*.orderId == ids
+        fetcher.transactionLoadFailure == loadFailure
+
+        where:
+        status                            | exitCode | payload                                                                                                                  || orders    | payments | ids          | loadFailure
+        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[]}'                                || 'success' | 'success' | []           | false
+        ProcessResult.Status.NON_ZERO_EXIT| 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"failed"},"cancellations":[],"orders":[{"order_number":"x","order_placed_date":"2026-01-01","grand_total":1,"financial_evidence":{},"payment_events":[]}]}' || 'success' | 'failed' | ['x'] | true
+        ProcessResult.Status.NON_ZERO_EXIT| 1        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
+        ProcessResult.Status.NON_ZERO_EXIT| 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | true
+        ProcessResult.Status.TIMED_OUT    | 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
+        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success"},"orders":[]}'                                                        || 'failed'  | 'failed' | []           | false
+        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":1,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
+        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":['                                   || 'failed'  | 'failed' | []           | false
+        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]} {}'                             || 'failed'  | 'failed' | []           | false
+    }
+
+    def 'negotiated cancellations are validated before they can invalidate cached facts'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = true
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.SUCCESS, 0, payload, '') }
+
+        when:
+        def result = new PythonAmazonOrderFetcher(config, runner).fetchOutcomes()
+
+        then:
+        result.ordersStatus == status
+        result.cancellations == expected
+
+        where:
+        payload || status | expected
+        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"2026-12-01"}]}' || 'success' | [id:'2026-12-01']
+        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}' || 'failed' | [:]
+        '{"schema_version":2,"outcomes":{"orders":"failed","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"2026-12-01"}]}' || 'failed' | [:]
+        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"bad"}]}' || 'failed' | [:]
+    }
+
     def "handles complete minimal and invalid records independently"() {
         expect:
         new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(payload)*.orderId == expected

@@ -12,6 +12,7 @@ import static java.nio.file.StandardOpenOption.WRITE
 
 /** Retrieval health stays separate from enrichment intent. */
 class AmazonLoadCooldown {
+    enum State { READY, ACTIVE, UNSAFE }
     private static final LOG = LoggerFactory.getLogger(AmazonLoadCooldown)
     private static final ObjectMapper JSON = new ObjectMapper()
     final Path path
@@ -56,7 +57,7 @@ class AmazonLoadCooldown {
     }
 
     /** Serialize retrieval and its health update, without waiting on another run. */
-    boolean locked(Closure action) {
+    boolean locked(Closure action, boolean allowActive = false) {
         FileChannel channel
         def held
         try {
@@ -81,8 +82,11 @@ class AmazonLoadCooldown {
             }
             held.withCloseable {
                 readRecord()
-                if (shouldSkip()) return false
-                beginFetch()
+                if (state == State.UNSAFE || (state == State.ACTIVE && !allowActive)) {
+                    shouldSkip()
+                    return false
+                }
+                if (state == State.READY) beginFetch()
                 action()
                 true
             }
@@ -90,15 +94,22 @@ class AmazonLoadCooldown {
     }
 
     boolean shouldSkip() {
-        if (unsafe) {
+        State state = getState()
+        if (state == State.UNSAFE) {
             LOG.warn('Amazon cooldown record is unsafe or unsupported; skipping Amazon only')
             return true
         }
-        if (record && started.isBefore(Instant.parse(record.expires_at))) {
+        if (state == State.ACTIVE) {
             LOG.info('Amazon transaction_load_failure active count={} expiry={}', record.consecutive_count, record.expires_at)
             return true
         }
         false
+    }
+
+    State getState() {
+        if (unsafe) return State.UNSAFE
+        if (record && started.isBefore(Instant.parse(record.expires_at))) return State.ACTIVE
+        State.READY
     }
 
     void beginFetch() { fetchStarted = clock.instant() }
