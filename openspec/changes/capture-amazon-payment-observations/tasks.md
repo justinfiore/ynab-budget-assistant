@@ -34,7 +34,7 @@ Task 3.5 remains unimplemented pending explicit approval. Its safety controls ar
 - [x] 4.4 Record bootstrap rows/quality before attempting continuation/order stages within the approved scope. Report the observed success/failure stages and coverage across the agreed trial scope; distinguish first-page failure, later loss and authentication problems. Do not infer reliability from one successful page or claim the historical cause from synthetic fixtures.
 - [ ] 4.5 Review whether retained recent observations meet Justin's agreed needs. If requests succeeds, leave `replace-amazon-payment-retrieval` deferred. If it fails, present the evidence and obtain separate activation approval for a replacement, not an optional fallback. Deployment/configuration/service actions require their own authorization.
 
-Tasks 4.3 and 4.4 cover the single authorized manual attempt below. First-page retrieval has not succeeded in this trial, and its exact failure cause remains unresolved. No replacement is activated.
+Tasks 4.3 and 4.4 cover the authorized trials below. First-page retrieval has not succeeded. The GET comparison identified a sign-in requirement; the earlier POST response remains unexplained. No replacement is activated.
 
 ## Production trial, December 24, 2026
 
@@ -47,10 +47,18 @@ The [Nextcloud deployment thread](https://ampcode.com/threads/T-01a22784-9aac-77
 
 This establishes an initial-bootstrap failure, not first-page success followed by later loss. `layout=html` is assigned before page parsing and does not prove a recognized payment page; HTTP 200 does not prove authentication. The broad `schema_failure` code and lack of retained raw responses or finer structural diagnostics cannot distinguish an unexpected layout, parser error or unrecognized authentication response. The next investigation needs secret-safe structural diagnostics. Detailed evidence remains private on the runner and in the deployment thread.
 
+## Diagnostic trials, December 24, 2026
+
+Justin authorized finer diagnostics, deployment, another controlled first-page trial and diagnostic-driven iteration within an additional $25 Amp budget. Commit [d1b611a](https://github.com/justinfiore/ynab-budget-assistant/commit/d1b611a1a127f64f5e115eacf80577c06c396418) added allowlisted parser/error codes, location classes and bounded selector counts without raw response or exception text.
+
+- The 20:30:29–20:31:07 UTC production run failed at `global_bootstrap`, POST HTTP 200, `operation=parse_page`, `error=AmazonAuthError`, `location=other`. All payment/sign-in/challenge/alert selector counts were zero. There were no accepted pages, observations, continuation/order-ledger stages or YNAB mutating requests. Only ordinary Amazon response-cookie persistence changed protected runtime state; cooldown remained absent.
+- At 20:34:22 UTC, one isolated GET using existing cookies returned HTTP 302 with a sign-in redirect target. Redirect following was disabled; no sign-in request, parser replay, credential refresh, updater call or state change occurred. This establishes a current payment authentication requirement, not the exact cause of the prior POST response or superiority of GET.
+- Further live acquisition stopped at the authentication gate. A regression fix now recognizes sign-in routes throughout payment response redirect history, so a later HTTP-200 page cannot conceal that evidence. It preserves exit 3/no new stdout, cooldown and financial guards. Successful retrieval still requires an explicitly authorized session refresh and another controlled trial; neither a transport replacement nor a reset follows from these findings.
+
 ## Offline verification
 
 - `.agents/scripts/build.sh --offline` and `.agents/scripts/run-tests.sh --offline` passed with Java 25 and the checked-in Gradle wrapper.
-- The pinned `requirements-amazon-orders.txt` environment passed all 34 bridge fixture tests and package compatibility checks. Preflight reports schema 3 and amazon-orders 6.0.0 without constructing a session.
+- The pinned `requirements-amazon-orders.txt` environment passed all 36 bridge fixture tests and package compatibility checks. Preflight reports schema 3 and amazon-orders 6.0.0 without constructing a session. Sign-in redirect regression fixtures fail on the preceding code while lookalike paths and query-string mentions remain negative controls.
 - Nine generated real-parser v3 envelopes passed through the Groovy decoder: first-page, empty continuing first-page, complete history, later load failure, bootstrap load failure, malformed row, unsupported currency, missing cursor and authentication exit. The last accepts no new stdout.
 - Public enrichment fixtures verify no writes from observations alone, conflict vetoes, and unchanged complete-payment and guarded order-only writes. Cache fixtures cover source-date expiry, restarts, uncertainty, conflicts, account scope, unsupported versions and dry-run preservation.
 

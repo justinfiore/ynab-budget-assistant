@@ -13,7 +13,7 @@ import hashlib
 import time
 from decimal import Decimal, InvalidOperation
 import sys
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 SCHEMA_VERSION = 3
 LOGIN_REQUIRED_EXIT_CODE = 3
@@ -273,6 +273,19 @@ def payment_history(session, days, order_id=None):
                 "challenge" if path.startswith(("/ap/cvf", "/errors/validateCaptcha")) else
                 "payments" if path == urlsplit(self.config.constants.TRANSACTION_HISTORY_URL).path else "other")
             self.details["operation"] = "check_response"
+            # A followed sign-in redirect can finish at a generic HTTP-200 page.
+            # Inspect routing evidence, never the URL's query or exception text.
+            signin_path = urlsplit(self.config.constants.SIGN_IN_URL).path.rstrip("/")
+            for hop in [*getattr(response.response, "history", []), response.response]:
+                hop_url = getattr(hop, "url", "") or ""
+                paths = [urlsplit(hop_url).path]
+                if 300 <= hop.status_code < 400:
+                    target = getattr(hop, "headers", {}).get("Location", "")
+                    if target:
+                        paths.append(urlsplit(urljoin(hop_url, target)).path)
+                if any(p == signin_path or p.startswith(signin_path + "/") for p in paths):
+                    self.details["location"] = "signin_redirect" if path != signin_path else "signin"
+                    raise LoginRequired("Amazon payments requires sign-in confirmation")
             amazon_session.check_response(response, meta=None)
             if self.status is not None and self.status != 200:
                 raise CaptureStopped("transport_failure")
@@ -304,6 +317,7 @@ def payment_history(session, days, order_id=None):
                 if not self.refreshed:
                     self.refreshed = True
                     response = self.response(amazon_session, url, data=next_page_data)
+                    self.details["operation"] = "load_check"
                 if self._is_load_failure(response):
                     raise TransactionLoadFailure()
             self.layout = "html"

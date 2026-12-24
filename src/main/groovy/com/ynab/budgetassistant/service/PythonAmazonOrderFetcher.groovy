@@ -78,7 +78,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                                       'embedded_state','embedded_fields','continuation_decode','rows','form_fields']) ||
                     !(d.error_kind in ['none','KeyError','TypeError','ValueError','AttributeError','JSONDecodeError','AmazonAuthError',
                                        'AmazonAuthRedirectError','LoginRequired','TransactionLoadFailure','CaptureStopped','ConnectionError','Timeout','HTTPError','other']) ||
-                    !(d.location in ['unknown','signin','challenge','payments','other']) ||
+                    !(d.location in ['unknown','signin','signin_redirect','challenge','payments','other']) ||
                     !(d.structure instanceof Map) || d.structure.keySet() != (['form','data','container','rows','signin','password','captcha','alerts'] as Set) ||
                     d.structure.values().any { !(it instanceof Integer) || it < 0 || it > 10000 } ||
                     (d.status != null && (!(d.status instanceof Integer) || d.status < 100 || d.status > 599)) ||

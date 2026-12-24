@@ -804,7 +804,7 @@ class BridgeTests(unittest.TestCase):
         def post(url, **kwargs):
             calls.append((url, kwargs))
             if "json" in kwargs:
-                return types.SimpleNamespace(response=types.SimpleNamespace(json=lambda: {"displayResponse": {"transactionsList": [row("$10.00")]}}))
+                return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200, json=lambda: {"displayResponse": {"transactionsList": [row("$10.00")]}}))
             return page([row()], True, "cursor-1")
         session.post = post
         events = bridge.payment_history(session, 30, "113-8849250-2919462")
@@ -858,7 +858,7 @@ class BridgeTests(unittest.TestCase):
         session.post = lambda *args, **kwargs: page([row()], True, None)
         with self.assertRaises(ValueError):
             bridge.payment_history(session, 30)
-        session.post = lambda *args, **kwargs: types.SimpleNamespace(response=types.SimpleNamespace(json=lambda:
+        session.post = lambda *args, **kwargs: types.SimpleNamespace(response=types.SimpleNamespace(status_code=200, json=lambda:
             {"displayResponse": {"transactionsList": [row()], "lastEvaluatedKey": "repeated"}})) if "json" in kwargs else page([row()], True, "repeated")
         with self.assertRaises(ValueError):
             bridge.payment_history(session, 30)
@@ -886,7 +886,7 @@ class BridgeTests(unittest.TestCase):
                         "paymentMethodDisplayStringData": {"paymentMethodName": "Visa", "paymentMethodNumber": {"lastDigits": "1234"}}}
                        for i, day in enumerate(dates[min(index, 2)])]
             if "json" in kwargs:
-                return types.SimpleNamespace(response=types.SimpleNamespace(json=lambda: {
+                return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200, json=lambda: {
                     "displayResponse": {"transactionsList": records, "lastEvaluatedKey": f"cursor-{index}"}}))
             payload = {"props": {"pageProps": {"token": "fixture", "request": {"locale": "en_US"},
                        "state": {"transactionResponseState": {"visibleTransactionResponse": {"transactionList": records},
@@ -1247,16 +1247,40 @@ class BridgeTests(unittest.TestCase):
         for html, operation, error, counts in cases:
             with self.subTest(operation=operation, counts=counts):
                 response = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200,
-                    url='https://www.amazon.com/ap/signin?token=private-url'), parsed=BeautifulSoup(html, 'html.parser'))
+                    url='https://www.amazon.com/fixture?token=private-url'), parsed=BeautifulSoup(html, 'html.parser'))
                 session, calls = self.payment_session([response])
                 code, output, stderr, _ = self.run_bridge(arguments=['--transaction-evidence', '--capture-mode', 'first_page'], payment_session=session)
                 diagnostic = json.loads(next(line for line in stderr.splitlines() if line.startswith('{')))
-                self.assertEqual((operation, error, 'signin'), (diagnostic['operation'], diagnostic['error_kind'], diagnostic['location']))
+                self.assertEqual((operation, error, 'other'), (diagnostic['operation'], diagnostic['error_kind'], diagnostic['location']))
                 self.assertEqual(dict({key: 0 for key in ('form','data','container','rows','signin','password','captcha','alerts')}, **counts), diagnostic['structure'])
                 self.assertEqual([], json.loads(output)['payment_observations'])
                 self.assertEqual(1, len(calls))
                 for secret in ('private-body', 'private-url', 'https://', 'Traceback'):
                     self.assertNotIn(secret, stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_signin_redirect_history_invalidates_even_a_recognized_final_payment_page(self):
+        for target, requires_login in [('/ap/signin?token=private-token', True),
+                ('https://www.amazon.com/ap/signin?token=private-token', True),
+                ('/ap/signin/extra', True), ('/ap/signin-other', False),
+                ('/cpe/yourpayments/transactions?return=/ap/signin', False)]:
+            with self.subTest(target=target):
+                response = self.payment_page([self.payment_row()])
+                response.response.url = 'https://www.amazon.com/cpe/yourpayments/transactions'
+                response.response.history = [types.SimpleNamespace(status_code=302,
+                    url=response.response.url, headers={'Location': target})]
+                session, calls = self.payment_session([response])
+                code, output, stderr, _ = self.run_bridge(arguments=['--transaction-evidence', '--capture-mode', 'first_page'], payment_session=session)
+                self.assertEqual(3 if requires_login else 0, code)
+                self.assertEqual(1, len(calls))
+                if requires_login:
+                    self.assertEqual('', output)
+                    self.assertIn('"location":"signin_redirect"', stderr)
+                    self.assertIn('"health":"auth_required"', stderr)
+                    self.assertIn('"observations":0', stderr)
+                else:
+                    self.assertEqual(1, len(json.loads(output)['payment_observations']))
+                self.assertNotIn('private-token', stderr)
 
     @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
     def test_v3_retains_only_earlier_recognized_rows_and_identifies_failed_stage(self):

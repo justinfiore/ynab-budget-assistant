@@ -175,6 +175,9 @@ These indicators do not prove authentication or a valid payment layout. The depe
 generic `AmazonAuthError` also represents unknown payment layouts, not just auth errors.
 No exception messages, URLs, queries, tokens, cursors, identifiers, raw pages or purchase
 details enter these logs. Diagnostic inspection adds no requests.
+An observed payment redirect through the configured sign-in route requires login even
+if its final response is HTTP 200. The bridge reports `auth_required` and accepts no new
+stdout in this case; it does not retry, refresh credentials or clear cooldown.
 
 **First-page health does not clear expired cooldown in this implementation.** That
 recovery change still requires explicit approval (OpenSpec task 3.5). A later named
