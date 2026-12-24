@@ -69,6 +69,7 @@ class AmazonService {
         List<AmazonOrder> allOrders = []
         Map<String, List<AmazonOrder>> qualifiedOrders = [:]
         List<Map> liveEvents = []
+        List<Map> observations = []
         Map<String, String> cancelledOrders = [:]
         boolean paymentsSucceeded = false
         boolean ordersSucceeded = false
@@ -96,6 +97,7 @@ class AmazonService {
                 stopFetching = orderFetcher.transactionLoadFailure
                 ordersSucceeded = result.ordersStatus == 'success'
                 paymentsSucceeded = result.paymentsStatus == 'success'
+                observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
                 if (ordersSucceeded) {
                     List<AmazonOrder> fetched = result.records.findAll { it.orderDate && it.knownTotalAmount != null }
@@ -126,6 +128,7 @@ class AmazonService {
                 recordLoadResult(evidenceFetcher, result)
                 stopFetching = evidenceFetcher.transactionLoadFailure
                 paymentsSucceeded = result.paymentsStatus == 'success'
+                observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
             } catch (Exception ignored) { logger.warn('Supplemental Amazon payment evidence unavailable; category writes require independent association') }
         }
@@ -141,10 +144,11 @@ class AmazonService {
 
         if (config.amazonCacheEnabled) {
             allOrders = new AmazonRetrievalCache(config, clock).assemble(qualifiedOrders, liveEvents, paymentsSucceeded,
-                cancelledOrders, enabledSources, ordersSucceeded && paymentsSucceeded, allOrders)
+                cancelledOrders, enabledSources, ordersSucceeded && paymentsSucceeded, allOrders, observations)
         } else {
             allOrders.addAll(qualifiedOrders.values().flatten() as List<AmazonOrder>)
             liveEvents.groupBy { it.order_id }.each { id, events -> allOrders << new AmazonOrder(orderId:id, paymentEvents:events) }
+            if (observations) allOrders << new AmazonOrder(paymentObservations:observations)
         }
         allOrders = allOrders.collectMany { order ->
             if (order.isReturn || !cancelledOrders.containsKey(order.orderId)) return [order]

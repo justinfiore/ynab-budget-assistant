@@ -9,6 +9,38 @@ import spock.lang.TempDir
 class Configuration_UT extends Specification {
     @TempDir File tempDir
 
+    def 'payment capture accepts only history or first_page and defaults to history'() {
+        given:
+        Map input = [schema_version:2, budget:[ynab:[api_key:'fixture',budget_id:'budget']], runtime:[:],
+            retailers:[amazon:[transaction_evidence:settings],walmart:[:],sheetz:[:]]]
+        File file = new File(tempDir,'capture.yml')
+        file.text = new org.yaml.snakeyaml.Yaml().dump(input)
+
+        when:
+        def config = new Configuration()
+        config.loadConfiguration(file)
+
+        then:
+        config.amazonPaymentCaptureMode == expected
+
+        where:
+        settings | expected
+        [:] | 'history'
+        [capture_mode:'history'] | 'history'
+        [capture_mode:'first_page'] | 'first_page'
+    }
+
+    def 'unknown or null payment capture mode fails validation'() {
+        when:
+        ConfigSchema.validate([schema_version:2,budget:[ynab:[:]],runtime:[:],retailers:[amazon:[transaction_evidence:[capture_mode:mode]]]],'fixture')
+
+        then:
+        thrown(IllegalArgumentException)
+
+        where:
+        mode << ['browser','',null,42]
+    }
+
     def 'Amazon cache settings use defaults and accept explicit values'() {
         given:
         File file = new File(tempDir, 'cache.yml')

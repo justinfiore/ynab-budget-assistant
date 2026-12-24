@@ -162,7 +162,7 @@ class AmazonLoadCooldown_UT extends Specification {
         given:
         config.amazonCsvFilePath = new File(directory, 'orders.csv').path
         new File(config.amazonCsvFilePath).text = 'Order ID,Order Date,Title,Price,Quantity\norder,2026-12-01,fixture,10,1'
-        def payload = new ObjectMapper().writeValueAsString([schema_version:2,
+        def payload = BridgeFixture.json([
             outcomes:[orders:'success',payments:'success'], cancellations:[[order_number:'order',order_placed_date:'2026-12-01']],
             orders:[[order_number:'order',order_placed_date:'2026-12-01',grand_total:10,financial_evidence:[purchase_eligible:false],
                      payment_events:[[key:'charge',order_id:'order',signed_cents:-1000],[key:'refund',order_id:'order',signed_cents:1000]]]]])
@@ -202,12 +202,49 @@ class AmazonLoadCooldown_UT extends Specification {
 
         where:
         evidence | payload                                                                                                                               | size | cleared
-        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[]}'                                              | 0    | true
-        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}' | 1 | true
-        true     | '{"schema_version":2,"outcomes":{"orders":"success","payments":"failed"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}' | 1 | false
-        false    | '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[]}'                                        | 0    | false
+        true     | BridgeFixture.json(outcomes:[orders:'success',payments:'success']) | 0 | true
+        true     | BridgeFixture.json(outcomes:[orders:'success',payments:'success'],orders:[[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10]]) | 1 | true
+        true     | BridgeFixture.json(outcomes:[orders:'success',payments:'failed'],orders:[[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10]]) | 1 | false
+        false    | BridgeFixture.json() | 0 | false
         true     | '{"schema_version":2,"orders":[]}'                                                                                                    | 0    | false
         true     | 'invalid'                                                                                                                             | 0    | false
+    }
+
+    def 'first-page selection honors active cooldown and does not implement unapproved partial recovery'() {
+        given:
+        cooldown().failed()
+        byte[] before = Files.readAllBytes(cooldown().path)
+        config.amazonTransactionEvidenceEnabled = true
+        config.amazonPaymentCaptureMode = mode
+        Map row = BridgeFixture.observation(stop_reason:reason)
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success', payments:'partial'], payment_observations:[row])
+        root.payment_capture += [mode:mode, page_count:1, validated_rows:1, coverage:'partial',
+            observed_start:row.date, observed_end:row.date, terminal_stage:stage, stop_reason:reason, health:health]
+        def runner = Mock(ProcessRunner)
+        def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner), cooldown(start.plusSeconds(offset)))
+
+        when:
+        def records = service.getOrders()
+
+        then:
+        (offset == 0 ? 0 : 1) * runner.run(_, _, _) >> new ProcessResult(
+            exit == 0 ? ProcessResult.Status.SUCCESS : ProcessResult.Status.NON_ZERO_EXIT, exit,
+            new ObjectMapper().writeValueAsString(root), '')
+        records.collectMany { it.paymentObservations }.size() == (offset == 0 || exit == 3 ? 0 : 1)
+        if (exit == 4) {
+            assert readRecord().consecutive_count == 2
+        } else {
+            assert Arrays.equals(before, Files.readAllBytes(cooldown().path))
+        }
+
+        where:
+        mode | offset | stage | health | reason | exit
+        'first_page' | 0 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
+        'first_page' | 3600 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
+        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'schema_failure' | 0
+        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'transport_failure' | 0
+        'first_page' | 3600 | 'global_bootstrap' | 'auth_required' | 'authentication' | 3
+        'history' | 3600 | 'global_continuation' | 'load_failed' | 'load_failure' | 4
     }
 
     def 'resumed failure extends from fetch start and the next recovery resets the schedule'() {
@@ -276,7 +313,7 @@ class AmazonLoadCooldown_UT extends Specification {
         def runner = Mock(ProcessRunner)
         def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner),
             cooldown(start.plusSeconds(3600)))
-        String payload = '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[{"order_number":"fixture","order_placed_date":"2026-12-01","grand_total":10,"items":[],"financial_evidence":{},"payment_events":[]}]}'
+        String payload = BridgeFixture.json(outcomes:[orders:'success',payments:'success'],orders:[[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10]])
 
         when:
         def orders = service.getOrders()
@@ -338,9 +375,11 @@ class AmazonLoadCooldown_UT extends Specification {
         def row = [order_number:id, order_placed_date:ordersSuccess ? '2026-12-13' : null,
             grand_total:ordersSuccess ? 10 : null, items:ordersSuccess ? [[title:'live',quantity:1]] : [],
             financial_evidence:[:], payment_events:paymentsSuccess ? [event] : []]
-        String payload = new ObjectMapper().writeValueAsString([schema_version:2,
+        Map envelope = BridgeFixture.envelope([
             outcomes:[orders:ordersSuccess ? 'success' : 'failed', payments:paymentsSuccess ? 'success' : 'failed'],
             cancellations:[], orders:ordersSuccess || paymentsSuccess ? [row] : []])
+        if (namedFailure) envelope.payment_capture += [health:'load_failed',stop_reason:'load_failure']
+        String payload = new ObjectMapper().writeValueAsString(envelope)
         def runner = Mock(ProcessRunner)
         def later = Clock.fixed(start.plusSeconds(60), ZoneOffset.UTC)
         def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner), new AmazonLoadCooldown(config, later), later)

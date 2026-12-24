@@ -1,5 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 3,
+  "outcomes": {"orders": "success", "payments": "not_requested"},
+  "cancellations": [],
+  "payment_observations": [],
+  "payment_capture": {
+    "mode": "history", "requested_start": "2026-01-01", "requested_end": "2026-12-31",
+    "observed_start": null, "observed_end": null, "page_count": 0, "validated_rows": 0,
+    "rejected_rows": 0, "coverage": "unknown", "order_ledgers_complete": false,
+    "terminal_stage": "not_requested", "stop_reason": "not_requested", "health": "not_requested"
+  },
   "orders": [
     {
       "order_number": "123-4567890-1234567",

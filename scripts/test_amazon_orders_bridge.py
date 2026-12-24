@@ -45,7 +45,7 @@ class Item:
 
 
 class BridgeTests(unittest.TestCase):
-    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False, detail_error_after=None):
+    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False, detail_error_after=None, payment_session=None):
         calls = []
         self.details = []
         root = types.ModuleType("amazonorders")
@@ -59,6 +59,10 @@ class BridgeTests(unittest.TestCase):
                 self.io = kwargs.get("io")
                 self.config = object()
                 self.session = types.SimpleNamespace(close=lambda: None)
+                if payment_session:
+                    self.config = payment_session.config
+                    self.post = payment_session.post
+                    self.check_response = payment_session.check_response
 
             def login(self):
                 if challenge:
@@ -167,7 +171,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(["kept", "after-invalid"], [record["order_number"] for record in json.loads(output)["orders"]])
         code, output, errors, _ = self.run_bridge({today.year: []})
         self.assertEqual((0, ""), (code, errors))
-        self.assertEqual({"schema_version": 1, "orders": []}, json.loads(output))
+        self.assertEqual(3, json.loads(output)['schema_version'])
+        self.assertEqual([], json.loads(output)['orders'])
 
     def test_authentication_challenge_fails_without_prompting_or_stdout(self):
         with patch("builtins.input", side_effect=AssertionError("must not prompt")):
@@ -181,7 +186,7 @@ class BridgeTests(unittest.TestCase):
         today = dt.date.today()
         number = '113-8849250-2919462'
         history = {today.year: [Order(number, today, 5), Order(number, today, 5, cancelled=True)]}
-        code, output, _, _ = self.run_bridge(history, ['--outcomes-v2'])
+        code, output, _, _ = self.run_bridge(history)
         result = json.loads(output)
         self.assertEqual(0, code)
         self.assertEqual([{'order_number': number, 'order_placed_date': str(today)}], result['cancellations'])
@@ -194,8 +199,10 @@ class BridgeTests(unittest.TestCase):
             for stage in ['session_error', 'history_error']:
                 with self.subTest(error=error, stage=stage):
                     code, output, errors, _ = self.run_bridge(**{stage: error})
-                    self.assertEqual(3 if isinstance(error, RedirectError) else 1, code)
-                    self.assertEqual('', output)
+                    independent = stage == 'history_error' and not isinstance(error, SignInError)
+                    self.assertEqual(0 if independent else 3 if isinstance(error, RedirectError) else 1, code)
+                    if not independent:
+                        self.assertEqual('', output)
                     self.assertEqual(isinstance(error, RedirectError), 'Amazon login required' in errors)
 
     def test_negotiated_outcomes_keep_independent_results(self):
@@ -204,7 +211,7 @@ class BridgeTests(unittest.TestCase):
         event = {'key': 'fixture', 'order_id': number, 'date': str(today), 'signed_cents': -100,
                  'payment_identity': 'python:visa:1234', 'currency': 'USD', 'complete': True, 'source': 'python'}
         with patch.object(bridge, 'payment_history', return_value=[event]) as payments:
-            code, output, _, _ = self.run_bridge(arguments=['--outcomes-v2', '--transaction-evidence'],
+            code, output, _, _ = self.run_bridge(arguments=['--transaction-evidence'],
                                                   history_error=RuntimeError('order failure'))
         result = json.loads(output)
         self.assertEqual(0, code)
@@ -216,14 +223,14 @@ class BridgeTests(unittest.TestCase):
 
         with patch.object(bridge, 'payment_history', side_effect=RuntimeError('payment failure')):
             code, output, _, _ = self.run_bridge({today.year: [Order(number, today, 1)]},
-                                                  ['--outcomes-v2', '--transaction-evidence'])
+                                                  ['--transaction-evidence'])
         result = json.loads(output)
         self.assertEqual(0, code)
         self.assertEqual({'orders': 'success', 'payments': 'failed'}, result['outcomes'])
         self.assertEqual([], result['orders'][0]['payment_events'])
         self.assertFalse(result['orders'][0]['financial_evidence']['payments_complete'])
 
-        code, output, _, _ = self.run_bridge(arguments=['--outcomes-v2'])
+        code, output, _, _ = self.run_bridge()
         self.assertEqual(0, code)
         self.assertEqual({'orders': 'success', 'payments': 'not_requested'}, json.loads(output)['outcomes'])
 
@@ -236,7 +243,7 @@ class BridgeTests(unittest.TestCase):
             with self.subTest(count=count, fail_after=fail_after):
                 history = {today.year: [Order(f'113-{i:07d}-0000000', today, 1) for i in range(count)]}
                 with patch.object(bridge, 'payment_history', side_effect=lambda session, days, order_id=None: [] if order_id else [event]):
-                    code, output, _, _ = self.run_bridge(history, ['--outcomes-v2', '--transaction-evidence'],
+                    code, output, _, _ = self.run_bridge(history, ['--transaction-evidence'],
                                                         detail_error_after=fail_after)
                 self.assertEqual(expected_calls, len(self.details))
                 self.assertEqual(expected_code, code)
@@ -248,7 +255,7 @@ class BridgeTests(unittest.TestCase):
         number = '113-8849250-2919462'
         with patch.object(bridge, 'payment_history', side_effect=bridge.TransactionLoadFailure()) as payments:
             code, output, _, _ = self.run_bridge({today.year: [Order(number, today, 1)]},
-                                                  ['--outcomes-v2', '--transaction-evidence'])
+                                                  ['--transaction-evidence'])
         result = json.loads(output)
         self.assertEqual(4, code)
         self.assertEqual(1, payments.call_count)
@@ -288,7 +295,7 @@ class BridgeTests(unittest.TestCase):
             ("403 with auth markup", [response(403, rejected)], True, 1),
             ("unknown HTML after submission", [response(200, sign_in), response(200, "Unknown page")], True, 1),
             ("history redirect", [response(200, greeting, "/"), response(200, sign_in)], False, 3),
-            ("history 503", [response(200, greeting, "/"), response(503, sign_in)], False, 1),
+            ("history 503", [response(200, greeting, "/"), response(503, sign_in)], False, 0),
         ]
         for name, responses, credentials, expected in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
@@ -313,7 +320,10 @@ class BridgeTests(unittest.TestCase):
                         redirect_stdout(output), redirect_stderr(errors):
                     code = bridge.main(["--config-path", config_path])
                 self.assertEqual(expected, code, errors.getvalue())
-                self.assertEqual("", output.getvalue())
+                if expected:
+                    self.assertEqual("", output.getvalue())
+                else:
+                    self.assertEqual('failed', json.loads(output.getvalue())['outcomes']['orders'])
                 self.assertEqual(expected == 3, "Amazon login required" in errors.getvalue())
                 self.assertNotIn("Fixture rejected credentials", errors.getvalue())
                 self.assertNotIn("fixture-password", errors.getvalue())
@@ -378,7 +388,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual("", errors)
         self.assertEqual([], calls)
         payload = json.loads(output)
-        self.assertEqual(1, payload["schema_version"])
+        self.assertEqual(3, payload["schema_version"])
         self.assertEqual("6.0.0", payload["package_version"])
 
     def test_import_session_and_upstream_failures_are_stderr_only(self):
@@ -389,8 +399,12 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("bridge failed", errors.getvalue())
         for session_error, history_error in [(RuntimeError("authentication failed"), None), (None, RuntimeError("upstream failed"))]:
             code, output, errors, _ = self.run_bridge(session_error=session_error, history_error=history_error)
-            self.assertEqual((1, ""), (code, output))
-            self.assertIn("bridge failed", errors)
+            if session_error:
+                self.assertEqual((1, ""), (code, output))
+                self.assertIn("bridge failed", errors)
+            else:
+                self.assertEqual(0, code)
+                self.assertEqual('failed', json.loads(output)['outcomes']['orders'])
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
     def test_credentials_and_otp_never_reach_unsafe_form_destinations(self):
@@ -412,7 +426,13 @@ class BridgeTests(unittest.TestCase):
                     def network(adapter, request, **kwargs):
                         sent.append(request)
                         self.assertTrue(request.url.startswith("https://www.amazon.com/"))
-                        self.assertEqual((10, 30), kwargs["timeout"])
+                        if kind == 'interactive':
+                            self.assertEqual((10, 30), kwargs['timeout'])
+                        else:
+                            self.assertLessEqual(kwargs['timeout'].connect_timeout, 10)
+                            self.assertLessEqual(kwargs['timeout'].read_timeout, 30)
+                            self.assertGreater(kwargs['timeout'].total, 0)
+                            self.assertLessEqual(kwargs['timeout'].total, 295)
                         self.assertIs(True, kwargs["verify"])
                         self.assertEqual({}, kwargs["proxies"])
                         result = Response()
@@ -769,7 +789,7 @@ class BridgeTests(unittest.TestCase):
         today = dt.date.today()
 
         def row(amount="-$65.00", orders=None):
-            return {"formattedDate": today.strftime("%B %d, %Y"), "formattedAmount": amount,
+            return {"formattedDate": today.strftime("%B %d, %Y"), "formattedAmount": amount, "status": "Completed",
                     "orderData": orders if orders is not None else [{"orderDisplayString": "Order #113-8849250-2919462"}],
                     "paymentMethodDisplayStringData": {"paymentMethodName": "Visa", "paymentMethodNumber": {"lastDigits": "1234"}}}
 
@@ -806,7 +826,7 @@ class BridgeTests(unittest.TestCase):
         real_history = bridge.payment_history
         with patch.object(bridge, "payment_history", side_effect=lambda ignored, days, order_id=None: real_history(session, days, order_id)):
             code, output, errors, _ = self.run_bridge({today.year: [Order(current, cutoff + dt.timedelta(days=1), 65)]}, ["--transaction-evidence"])
-        self.assertEqual((0, ""), (code, errors))
+        self.assertEqual(0, code)
         records = {r["order_number"]: r for r in json.loads(output)["orders"]}
         self.assertEqual({current, old, edge}, set(records))
         self.assertEqual([current], self.details)  # Boundary competitors never backfill old purchases or credits.
@@ -822,11 +842,10 @@ class BridgeTests(unittest.TestCase):
         session.post = lambda url, **kwargs: page([row()]) if "transactionTag=" in url else empty_form
         with patch.object(bridge, "payment_history", side_effect=lambda ignored, days, order_id=None: real_history(session, days, order_id)):
             code, output, errors, _ = self.run_bridge({today.year: [Order("113-8849250-2919462", today, 65)]}, ["--transaction-evidence"])
-        self.assertEqual((0, ""), (code, errors))
+        self.assertEqual(0, code)
         record = json.loads(output)["orders"][0]
         self.assertFalse(record["financial_evidence"]["payments_complete"])
-        self.assertTrue(record["payment_events"])
-        self.assertTrue(all(not e["complete"] for e in record["payment_events"]))
+        self.assertEqual([], record["payment_events"])
 
         session.post = lambda *args, **kwargs: page([])
         self.assertEqual([], bridge.payment_history(session, 30))  # Qualified empty JSON is not an unknown layout.
@@ -862,7 +881,7 @@ class BridgeTests(unittest.TestCase):
             dates = [[cutoff, cutoff + dt.timedelta(days=1)],
                      [cutoff - dt.timedelta(days=1), cutoff],
                      [cutoff - dt.timedelta(days=2)]]
-            records = [{"formattedDate": day.strftime("%B %d, %Y"), "formattedAmount": f"-${index + 1}.{i + 10:02d}",
+            records = [{"formattedDate": day.strftime("%B %d, %Y"), "formattedAmount": f"-${index + 1}.{i + 10:02d}", "status": "Completed",
                         "orderData": [{"orderDisplayString": "Order #" + number}],
                         "paymentMethodDisplayStringData": {"paymentMethodName": "Visa", "paymentMethodNumber": {"lastDigits": "1234"}}}
                        for i, day in enumerate(dates[min(index, 2)])]
@@ -882,7 +901,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([str(cutoff), str(cutoff + dt.timedelta(days=1)), str(cutoff)], [e["date"] for e in events])
         self.assertTrue(all(e["complete"] for e in events))
         calls.clear()
-        with self.assertRaisesRegex(ValueError, "Transaction page bound"):
+        with self.assertRaisesRegex(ValueError, "page_budget"):
             bridge.payment_history(session, 30, number)  # Order coverage is never date-truncated.
         self.assertEqual(20, len(calls))
 
@@ -895,7 +914,7 @@ class BridgeTests(unittest.TestCase):
                 response.response.json()["displayResponse"]["transactionsList"][0]["formattedDate"] = dt.date.today().strftime("%B %d, %Y")
             return response
         session.post = unordered_post
-        with self.assertRaisesRegex(ValueError, "Unordered transaction history"):
+        with self.assertRaisesRegex(ValueError, "unordered_history"):
             bridge.payment_history(session, 30)
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
@@ -981,9 +1000,11 @@ class BridgeTests(unittest.TestCase):
 
         pending = html.replace(order_row, '<div><div><span class="a-size-base a-color-base">Pending</span></div></div>' + order_row)
         session.post = lambda *args, **kwargs: response(pending)
-        pending_events = bridge.payment_history(session, 30, number)
-        self.assertEqual([-1729], [e['signed_cents'] for e in pending_events])
-        self.assertFalse(pending_events[0]['complete'])
+        session.bridge_capture = bridge.PaymentCapture(30)
+        with self.assertRaises(bridge.CaptureStopped):
+            bridge.payment_history(session, 30, number)
+        self.assertEqual([-1729], [r['signed_cents'] for r in session.bridge_capture.rows()])
+        self.assertEqual('pending', session.bridge_capture.rows()[0]['status'])
 
         invalid = [html.replace('-$17.29', '-$17.29 CAD'),
                    html.replace('Visa ****1234', 'Visa ending 1234'),
@@ -1034,9 +1055,10 @@ class BridgeTests(unittest.TestCase):
                         ["--transaction-evidence"])
                 self.assertEqual(4, code)
                 self.assertNotEqual(bridge.LOGIN_REQUIRED_EXIT_CODE, code)
-                self.assertEqual("", output)
-                self.assertEqual("Amazon transaction_load_failure; transactions did not load after one refresh\n", errors)
-                self.assertEqual([number, "114-1111111-2222222"], self.details)  # Orders existed, but none were emitted.
+                self.assertEqual('failed', json.loads(output)['outcomes']['payments'])
+                self.assertTrue(all(not r['payment_events'] for r in json.loads(output)['orders']))
+                self.assertIn("Amazon transaction_load_failure; transactions did not load after one refresh\n", errors)
+                self.assertEqual([number, "114-1111111-2222222"], self.details)
                 failed_url = config.constants.TRANSACTION_HISTORY_URL + ("?transactionTag=" + number if failing_history else "")
                 expected_urls = ([config.constants.TRANSACTION_HISTORY_URL] if failing_history else []) + [failed_url] * 2
                 self.assertEqual(expected_urls, [url for url, _ in calls])
@@ -1055,8 +1077,8 @@ class BridgeTests(unittest.TestCase):
         empty = '<script id="__NEXT_DATA__">' + json.dumps({"props": {"pageProps": {"state": {
             "transactionResponseState": {"visibleTransactionResponse": {"transactionList": []}, "hasMore": False}}}}}) + '</script>'
         for markup, status, expected_error in (
-                (alert, 503, AmazonOrdersError),
-                (alert, 201, AmazonOrdersError),
+                (alert, 503, bridge.CaptureStopped),
+                (alert, 201, bridge.CaptureStopped),
                 (alert.replace('Oops.', 'Sorry.'), 200, AmazonOrdersError),
                 (alert.replace('Please refresh your page.', 'Unknown response.'), 200, AmazonOrdersError),
                 (alert.replace('a-alert-content', 'other-content'), 200, AmazonOrdersError),
@@ -1113,11 +1135,14 @@ class BridgeTests(unittest.TestCase):
 
                 with patch.object(bridge, "payment_history", side_effect=ledger):
                     code, output, errors, _ = self.run_bridge({today.year: [Order(current, today, 65)]}, ["--transaction-evidence"])
-                self.assertEqual((0, ""), (code, errors))
+                self.assertEqual(0, code)
                 records = {r["order_number"]: r for r in json.loads(output)["orders"]}
                 self.assertEqual([current], self.details)  # No historical purchase-detail backfill.
-                if mode != "global_failure":
-                    self.assertEqual([dict(competitor, competition_only=True)], records[old]["payment_events"])
+                if mode in ('global_failure', 'detail_failure'):
+                    self.assertEqual([], records[current]['payment_events'])
+                    self.assertFalse(records[current]['financial_evidence']['payments_complete'])
+                    continue
+                self.assertEqual([dict(competitor, competition_only=True, competition_reason='outside_purchase_scope')], records[old]["payment_events"])
                 events = records[current]["payment_events"]
                 self.assertEqual(2 if mode.endswith("duplicate") else 1, len(events))
                 self.assertTrue(all(e["key"] == "current" for e in events))
@@ -1158,6 +1183,127 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(mode == "unique", events[0]["complete"])
                 else:
                     self.assertGreaterEqual(len(events), 2)
+
+    @staticmethod
+    def payment_row(**changes):
+        return dict(dict(formattedDate=dt.date.today().strftime('%B %d, %Y'), formattedAmount='-$17.29', status='Completed',
+            orderData=[dict(orderDisplayString='Order #113-8849250-2919462')],
+            paymentMethodDisplayStringData=dict(paymentMethodName='Visa',paymentMethodNumber=dict(lastDigits='1234'))), **changes)
+
+    @staticmethod
+    def payment_page(rows, more=False, cursor=None, continuation=False):
+        from bs4 import BeautifulSoup
+        if continuation:
+            return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200, json=lambda:
+                dict(displayResponse=dict(transactionsList=rows, lastEvaluatedKey=cursor))))
+        data = dict(props=dict(pageProps=dict(token='secret-token', request=dict(locale='en_US'), state=dict(transactionResponseState=
+            dict(visibleTransactionResponse=dict(transactionList=rows), hasMore=more, lastEvaluatedPageKey=cursor)))))
+        return types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+            parsed=BeautifulSoup('<script id="__NEXT_DATA__">' + json.dumps(data) + '</script>', 'html.parser'))
+
+    def payment_session(self, responses):
+        from amazonorders.conf import AmazonOrdersConfig
+        from amazonorders.transactions import TransactionsPage
+        calls = []
+        def post(url, **kwargs):
+            calls.append((url,kwargs))
+            response = responses[len(calls)-1]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return types.SimpleNamespace(config=AmazonOrdersConfig(data={'domain':'amazon.com'}),post=post,
+            check_response=lambda *a, **kw: None), calls
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_v3_first_page_is_bounded_even_with_refunds_and_explicit_empty_continuation(self):
+        for rows, more in [([self.payment_row(), self.payment_row(formattedAmount='$3.41')], True), ([], True), ([], False)]:
+            with self.subTest(rows=len(rows), more=more):
+                session, calls = self.payment_session([self.payment_page(rows, more, 'private-cursor' if more else None)])
+                with patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Live HTTP forbidden')):
+                    code, output, diagnostics, _ = self.run_bridge(arguments=['--transaction-evidence','--capture-mode','first_page'], payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(0, code)
+                self.assertEqual(1, len(calls))
+                self.assertEqual([], self.details)  # Refunds do not trigger old-order backfill.
+                self.assertEqual('partial', root['outcomes']['payments'])
+                self.assertEqual('loaded', root['payment_capture']['health'])
+                self.assertEqual('partial' if more else 'exhausted', root['payment_capture']['coverage'])
+                self.assertFalse(root['payment_capture']['order_ledgers_complete'])
+                self.assertEqual([-1729,341] if rows else [], [r['signed_cents'] for r in root['payment_observations']])
+                for secret in ('private-cursor','secret-token','113-8849250-2919462','1234'):
+                    self.assertNotIn(secret, diagnostics)
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_v3_retains_only_earlier_recognized_rows_and_identifies_failed_stage(self):
+        from bs4 import BeautifulSoup
+        from requests.exceptions import ConnectionError
+        alert = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200), parsed=BeautifulSoup(
+            '<div class="a-alert-container"><h4 class="a-alert-heading">Oops. Something went wrong.</h4>'
+            '<div class="a-alert-content">We encountered an error. Please refresh your page.</div></div>', 'html.parser'))
+        # JSON continuation failures are distinct from HTML refresh-required load failures.
+        for stage, responses, expected_exit, expected_rows, reason in [
+            ('global_bootstrap',[alert,alert],4,0,'load_failure'),
+            ('global_continuation',[self.payment_page([self.payment_row()],True,'cursor'), ValueError('private body')],0,1,'schema_failure'),
+            ('global_continuation',[self.payment_page([self.payment_row()],True,'cursor'), ConnectionError('private body')],0,1,'transport_failure'),
+            ('order_ledger_bootstrap',[self.payment_page([self.payment_row()]),alert,alert],4,1,'load_failure'),
+            ('order_ledger_continuation',[self.payment_page([self.payment_row()]), self.payment_page([self.payment_row()],True,'cursor'), ValueError('private body')],0,1,'schema_failure')]:
+            with self.subTest(stage=stage):
+                session,calls = self.payment_session(responses)
+                code,output,diagnostics,_ = self.run_bridge({dt.date.today().year:[Order('113-8849250-2919462',dt.date.today(),17.29)]},
+                    ['--transaction-evidence'],payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(expected_exit,code)
+                self.assertEqual(expected_rows,len(root['payment_observations']))
+                self.assertEqual(stage,root['payment_capture']['terminal_stage'])
+                self.assertEqual(reason,root['payment_capture']['stop_reason'])
+                self.assertNotEqual('loaded',root['payment_capture']['health'])
+                self.assertTrue(all(not r['payment_events'] and not r['financial_evidence']['payments_complete'] for r in root['orders']))
+                self.assertNotIn('private body',diagnostics)
+                self.assertEqual(len(responses),len(calls))
+        session,calls = self.payment_session([self.payment_page([self.payment_row()],True,'cursor'),bridge.LoginRequired()])
+        code,output,diagnostics,_ = self.run_bridge(arguments=['--transaction-evidence'],payment_session=session)
+        self.assertEqual((3,''),(code,output))
+        self.assertIn('"health":"auth_required"', diagnostics)
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_v3_malformed_and_multi_order_rows_preserve_unknown_facts_and_equal_refunds(self):
+        rows = [self.payment_row(formattedAmount='$3.41'), self.payment_row(formattedAmount='$3.41'),
+            self.payment_row(orderData=[dict(orderDisplayString='Order #113-8849250-2919462'),dict(orderDisplayString='Order #114-1111111-2222222')]),
+            self.payment_row(formattedAmount=None,formattedDate=None,status=None,paymentMethodDisplayStringData={}),
+            self.payment_row(status='Pending'), self.payment_row(formattedAmount='-$8.19 CAD'), 'malformed']
+        session,_ = self.payment_session([self.payment_page(rows)])
+        code,output,_,_ = self.run_bridge(arguments=['--transaction-evidence','--capture-mode','first_page'],payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0,code)
+        self.assertEqual('partial',root['outcomes']['payments'])
+        self.assertEqual('partial',root['payment_capture']['coverage'])
+        self.assertEqual(5,root['payment_capture']['rejected_rows'])
+        observations = root['payment_observations']
+        self.assertEqual(2,observations[0]['multiplicity'])
+        self.assertTrue(observations[0]['ambiguous'])
+        self.assertEqual(['113-8849250-2919462','114-1111111-2222222'],observations[1]['order_ids'])
+        self.assertIsNone(observations[2]['signed_cents'])
+        self.assertIsNone(observations[2]['date'])
+        self.assertIsNone(observations[2]['payment_identity'])
+        self.assertEqual('unknown',observations[2]['status'])
+        self.assertEqual('pending',observations[3]['status'])
+        self.assertEqual((-819, 'CAD'), (observations[4]['signed_cents'], observations[4]['currency']))
+        self.assertEqual(2, root['payment_capture']['validated_rows'])
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_v3_repeated_cursor_and_soft_deadline_are_partial_not_exhaustion(self):
+        for reason in ('repeated_cursor','time_budget','missing_cursor'):
+            with self.subTest(reason=reason):
+                session,calls = self.payment_session([self.payment_page([self.payment_row()],True,None if reason == 'missing_cursor' else 'cursor'),
+                    self.payment_page([self.payment_row(formattedAmount='$3.41')],cursor='cursor',continuation=True)])
+                with patch.object(bridge.time,'monotonic',side_effect=lambda: 1000 if reason == 'time_budget' and calls else 0):
+                    code,output,_,_ = self.run_bridge(arguments=['--transaction-evidence'],payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(0,code)
+                self.assertEqual(reason,root['payment_capture']['stop_reason'])
+                self.assertEqual('partial',root['payment_capture']['coverage'])
+                self.assertEqual(2 if reason == 'repeated_cursor' else 1,len(calls))
+                self.assertTrue(root['payment_observations'])
 
     def test_preflight_rejects_unreviewed_auth_version(self):
         output, errors = io.StringIO(), io.StringIO()

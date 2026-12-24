@@ -32,14 +32,14 @@ class AmazonRetrievalCache {
         ordersFile = new AmazonCacheFile(Paths.get(config.amazonJournalFile + '.orders-cache.json'), scope, config.amazonCacheRetentionDays, clock,
             { key, record -> AmazonCacheRecords.validateOrderRecord(key, record) })
         paymentsFile = new AmazonCacheFile(Paths.get(config.amazonJournalFile + '.payments-cache.json'), scope, config.amazonCacheRetentionDays, clock,
-            { key, record -> AmazonCacheRecords.validatePaymentRecord(key, record) })
+            { key, record -> AmazonCacheRecords.validatePaymentRecord(key, record) }, 2)
     }
 
     /** Sources in liveOrders have qualified success; missing sources did not succeed. */
     List<AmazonOrder> assemble(Map<String, List<AmazonOrder>> liveOrders, List<Map> liveEvents,
                                boolean paymentsSucceeded, Map<String, String> cancellations,
                                Set<String> enabledSources, boolean bothPythonPartsSucceeded,
-                               List<AmazonOrder> unqualifiedOrders = []) {
+                               List<AmazonOrder> unqualifiedOrders = [], List<Map> liveObservations = []) {
         Instant now = clock.instant()
         String observed = now.toString()
         Map incomingOrders = [:]
@@ -79,9 +79,14 @@ class AmazonRetrievalCache {
                 }
             }
         }
+        if (liveObservations) {
+            incomingPayments = (incomingPayments ?: [:]) + AmazonCacheRecords.observations(liveObservations, now)
+        }
         Map retainedPayments = config.isAmazonTransactionEvidenceEnabled() ?
             paymentsFile.assemble(incomingPayments, config.isDryRun()) : [:]
         if (!config.isAmazonTransactionEvidenceEnabled()) paymentsFile.assemble(null, config.isDryRun())
+        List<Map> observations = AmazonPaymentObservations.merge(
+            AmazonCacheRecords.decodeObservations(retainedPayments.findAll { key, record -> record.payload.kind == 'observation' }), liveObservations)
 
         Set cancelled = new HashSet(cancellations.keySet())
         retainedOrders.each { key, record ->
@@ -140,7 +145,14 @@ class AmazonRetrievalCache {
                 ledger.payload.order_fingerprint == ItemClassificationService.fingerprint(AmazonCacheCodec.order(order)) &&
                 members.every { key, value -> value.observed_at == ledger.observed_at &&
                     ledger.payload.members[key] == ItemClassificationService.fingerprint(value.payload.observations) }
+            boolean contradicted = events.findAll { it.order_id == order.orderId }.any { event ->
+                observations.any { row -> AmazonPaymentObservations.conflicts(row, event) &&
+                    !events.any { it.order_id == order.orderId && it.complete == true && it.competition_only != true &&
+                        AmazonPaymentObservations.corroborates(row, it) } }
+            }
+            if (contradicted) covered = false
             boolean usedCache = order.cachePaymentCoverage == false ||
+                contradicted ||
                 (config.isAmazonTransactionEvidenceEnabled() && !bothPythonPartsSucceeded) ||
                 members.any { key, value -> !incomingPayments?.containsKey(key) }
             if (usedCache) order.cachePaymentCoverage = covered
@@ -193,6 +205,7 @@ class AmazonRetrievalCache {
             if (existing) existing.paymentEvents = (existing.paymentEvents ?: []) + copies
             else assembled << new AmazonOrder(orderId:id, paymentEvents:copies)
         }
+        if (observations) assembled << new AmazonOrder(paymentObservations:observations)
         LOG.info('Amazon cache assembly: live_orders={} retained_order_records={} live_payments={} retained_payment_records={} payments_status={}',
             liveOrders.values().sum { it.size() } ?: 0, retainedOrders.size(), liveEvents.size(), eventRecords.size(), paymentsSucceeded ? 'success' : 'unavailable')
         assembled

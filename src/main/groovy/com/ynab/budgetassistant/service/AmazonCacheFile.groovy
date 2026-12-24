@@ -24,8 +24,9 @@ class AmazonCacheFile {
     private final LocalDate today
     private final Closure payloadValidator
     private final String part
+    private final int version
 
-    AmazonCacheFile(Path path, String scope, int retentionDays, Clock clock = Clock.systemUTC(), Closure payloadValidator = null) {
+    AmazonCacheFile(Path path, String scope, int retentionDays, Clock clock = Clock.systemUTC(), Closure payloadValidator = null, int version = 1) {
         if (!scope || retentionDays <= 0) throw new IllegalArgumentException('Invalid cache configuration')
         this.path = path.toAbsolutePath().normalize()
         this.scope = scope
@@ -33,6 +34,7 @@ class AmazonCacheFile {
         this.today = LocalDate.ofInstant(clock.instant(), ZoneOffset.UTC)
         this.payloadValidator = payloadValidator
         this.part = path.fileName.toString().contains('payments') ? 'payments' : 'orders'
+        this.version = version
     }
 
     /** Missing input means no successful observation; empty input is a qualified empty observation. */
@@ -53,7 +55,7 @@ class AmazonCacheFile {
                     Map old = read()
                     Map result = merge(old, incoming, invalidated)
                     if (result != old) {
-                        byte[] data = JSON.writeValueAsBytes([version:1, scope:scope, records:result])
+                        byte[] data = JSON.writeValueAsBytes([version:version, scope:scope, records:result])
                         if (data.length > LIMIT) throw new IllegalStateException('Cache size limit')
                         ProtectedJournal.atomic(path, data)
                     }
@@ -88,7 +90,7 @@ class AmazonCacheFile {
             bytes = output.toByteArray()
         }
         Map document = JSON.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(bytes)
-        if (document.keySet() != (['version', 'scope', 'records'] as Set) || !(document.version instanceof Integer) || document.version != 1 ||
+        if (document.keySet() != (['version', 'scope', 'records'] as Set) || !(document.version instanceof Integer) || document.version != version ||
             document.scope != scope || !(document.records instanceof Map)) throw new IllegalStateException('Invalid cache document')
         validate(document.records as Map)
         document.records as Map
@@ -118,6 +120,10 @@ class AmazonCacheFile {
         List old = previous.payload.observations
         List fresh = incoming.payload.observations
         String kind = incoming.payload.kind
+        if (kind == 'observation') {
+            return new LinkedHashMap(incoming) + [payload:new LinkedHashMap(incoming.payload as Map) +
+                [observations:AmazonPaymentObservations.merge(old, fresh)]]
+        }
         boolean unknownRefund = kind == 'refund' && fresh.every { it instanceof Map && !it.occurrence }
         if (unknownRefund) {
             // A narrow response cannot prove that an indistinguishable earlier notice disappeared.

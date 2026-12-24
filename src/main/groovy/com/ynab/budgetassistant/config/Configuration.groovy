@@ -36,6 +36,7 @@ class Configuration {
     String amazonFingerprintCredentialsFile
     Map<String,String> amazonPaymentAccounts = [:]
     Boolean amazonTransactionEvidenceEnabled
+    String amazonPaymentCaptureMode = 'history'
     boolean amazonRefundEmailEvidenceEnabled = false
     String amazonPythonExecutable
     String amazonPythonBridgeScript
@@ -120,6 +121,7 @@ class Configuration {
             if ((transactionEvidence != null && !(transactionEvidence instanceof Boolean)) ||
                 (refundEmail != null && !(refundEmail instanceof Boolean))) throw new IllegalArgumentException('Amazon evidence enablement must be boolean')
             this.amazonTransactionEvidenceEnabled = transactionEvidence
+            this.amazonPaymentCaptureMode = config.retailers.amazon?.transaction_evidence?.capture_mode ?: 'history'
             this.amazonRefundEmailEvidenceEnabled = refundEmail ?: false
             this.amazonPythonExecutable = resolvePath(config.retailers.amazon?.python?.executable)
             this.amazonPythonBridgeScript = resolvePath(config.retailers.amazon?.python?.bridge_script)
@@ -222,6 +224,7 @@ class Configuration {
                 amazonPythonTimeoutSeconds > 0 && amazonPythonMaxOutputBytes > 0
 
             if (!(amazonEnrichment in ['memo_only','item_categories'])) return invalidAmazon('amazon.enrichment must be memo_only or item_categories')
+            if (!(amazonPaymentCaptureMode in ['history','first_page'])) return invalidAmazon('Amazon capture_mode must be history or first_page')
             if (amazonEnrichment == 'item_categories' && !amazonCategorization.categories) return invalidAmazon('Amazon item_categories requires its own category shortlist, without a default')
             if (amazonOrderFetcher != AMAZON_FETCHER_PYTHON && isAmazonTransactionEvidenceEnabled() && !hasPythonConfig) return invalidAmazon('Amazon transaction evidence requires Python runtime/session settings')
             if (amazonRefundEmailEvidenceEnabled && !hasEmailConfig) return invalidAmazon('Supplemental refund email requires explicit IMAP credentials')

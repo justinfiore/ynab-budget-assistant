@@ -10,11 +10,12 @@ import logging
 import os
 import re
 import hashlib
+import time
 from decimal import Decimal, InvalidOperation
 import sys
 from urllib.parse import parse_qs, urlsplit
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 LOGIN_REQUIRED_EXIT_CODE = 3
 TRANSACTION_LOAD_FAILURE_EXIT_CODE = 4
 ADJUSTMENTS = {
@@ -31,6 +32,74 @@ class TransactionLoadFailure(Exception):
 
 class RetrievalLimitExceeded(ValueError):
     """A retrieval budget was exhausted; no partial result may qualify."""
+
+
+class CaptureStopped(ValueError):
+    """A bounded payment traversal stopped without proving history coverage."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+class PaymentCapture:
+    """Account-local observations, never authoritative events or raw response data."""
+
+    def __init__(self, days, mode="history", requested=True, timeout=300):
+        self.deadline = time.monotonic() + max(0, timeout - min(5, timeout / 5))
+        self.observations = {}
+        self.histories = {}
+        self.data = dict(mode=mode, requested_start=str(dt.date.today() - dt.timedelta(days=days + 14)),
+                         requested_end=str(dt.date.today()), observed_start=None, observed_end=None,
+                         page_count=0, validated_rows=0, rejected_rows=0, coverage="unknown",
+                         order_ledgers_complete=False, terminal_stage="not_requested",
+                         stop_reason="not_requested", health="unavailable" if requested else "not_requested")
+
+    def check_deadline(self):
+        if time.monotonic() >= self.deadline:
+            raise CaptureStopped("time_budget")
+
+    def retain(self, rows, history, stage):
+        counts = {}
+        for row in rows:
+            key = json.dumps(row, sort_keys=True, separators=(",", ":"))
+            counts[key] = counts.get(key, 0) + 1
+        if len(self.observations.keys() | counts.keys()) > 4000:
+            raise CaptureStopped("page_budget")
+        for key, count in counts.items():
+            histories = self.histories.setdefault(key, {})
+            histories[history] = histories.get(history, 0) + count
+            observation = self.observations.setdefault(key, dict(json.loads(key), version=1,
+                parser_version="requests-v3", multiplicity=1, ambiguous=False, stages=[]))
+            observation["multiplicity"] = max(histories.values())
+            observation["ambiguous"] = observation["multiplicity"] > 1
+            observation["stages"] = sorted(set(observation["stages"] + [stage]))
+        dates = [o["date"] for o in self.observations.values() if o["date"]]
+        self.data.update(observed_start=min(dates) if dates else None, observed_end=max(dates) if dates else None)
+
+    def rows(self):
+        return [dict(row, stop_reason=self.data["stop_reason"]) for row in self.observations.values()]
+
+    def failure(self, error):
+        from requests.exceptions import RequestException
+        from amazonauth.exception import AmazonAuthRedirectError
+        reason = ("load_failure" if isinstance(error, TransactionLoadFailure) else
+                  "authentication" if isinstance(error, (LoginRequired, AmazonAuthRedirectError)) else
+                  "transport_failure" if isinstance(error, RequestException) else
+                  error.reason if isinstance(error, CaptureStopped) else "schema_failure")
+        self.data.update(health="load_failed" if reason == "load_failure" else "auth_required" if reason == "authentication" else "unavailable",
+                         stop_reason=reason, coverage="partial" if self.observations else "unknown",
+                         order_ledgers_complete=False)
+
+
+def payment_diagnostic(capture, status=None, layout="unknown", validated=0, rejected=0):
+    # Fixed keys and enums only. Never log exceptions, URLs, input state or row facts.
+    data = capture.data
+    print(json.dumps(dict(transport="requests", stage=data["terminal_stage"], method="POST",
+                          status=status, layout=layout, page_count=data["page_count"],
+                          validated_rows=validated, rejected_rows=rejected,
+                          observations=sum(o["multiplicity"] for o in capture.observations.values()),
+                          health=data["health"], stop_reason=data["stop_reason"]), separators=(",", ":")), file=sys.stderr)
 
 
 def cents(raw):
@@ -156,10 +225,32 @@ def financial_evidence(order):
 def payment_history(session, days, order_id=None):
     """Bound pages locally and inspect orderData BEFORE upstream first-reference flattening."""
     from amazonorders.transactions import TransactionsPage
+    from types import SimpleNamespace
+    capture = getattr(session, "bridge_capture", None) or PaymentCapture(days)
+    history_key = order_id or "global"
 
     class ObservedPage(TransactionsPage):
         qualified = True
         refreshed = False
+        status = None
+        layout = "unknown"
+        raw_observations = None
+        rejected = 0
+        validated = 0
+        stop_after = None
+
+        def response(self, amazon_session, url, **kwargs):
+            capture.check_deadline()
+            try:
+                response = amazon_session.post(url, **kwargs)
+            except Exception as error:
+                self.status = getattr(getattr(error, 'response', None), 'status_code', None)
+                raise
+            self.status = getattr(response.response, 'status_code', None)
+            amazon_session.check_response(response, meta=None)
+            if self.status is not None and self.status != 200:
+                raise CaptureStopped("transport_failure")
+            return response
 
         def _is_load_failure(self, response):
             from amazonauth.util import select_one
@@ -178,76 +269,142 @@ def payment_history(session, days, order_id=None):
                 for alert in response.parsed.select('.a-alert-container'))
 
         def _get_form_page(self, amazon_session, url, next_page_data):
-            response = amazon_session.post(url, data=next_page_data)
-            amazon_session.check_response(response, meta=next_page_data)
+            response = self.response(amazon_session, url, data=next_page_data)
             # Amazon sometimes returns HTTP 200 with its refresh-required error
             # page instead of a ledger. Refresh once per history, never certify
             # that response as empty or relax parsing of the replacement page.
             if self._is_load_failure(response):
                 if not self.refreshed:
                     self.refreshed = True
-                    response = amazon_session.post(url, data=next_page_data)
-                    amazon_session.check_response(response, meta=next_page_data)
+                    response = self.response(amazon_session, url, data=next_page_data)
                 if self._is_load_failure(response):
                     raise TransactionLoadFailure()
+            self.layout = "html"
             return self.parse_page(response.parsed)
 
         def _parse_transaction_data_tag(self, tag):
+            self.layout = "json"
             state = json.loads(tag.string or "")["props"]["pageProps"]["state"]["transactionResponseState"]
+            if not isinstance(state.get("hasMore"), bool):
+                raise CaptureStopped("schema_failure")
+            result = super()._parse_transaction_data_tag(tag)
             if state.get("hasMore") and not state.get("lastEvaluatedPageKey"):
-                raise ValueError("Missing transaction cursor")
-            return super()._parse_transaction_data_tag(tag)
+                self.stop_after = 'missing_cursor'
+            return result
+
+        def _get_data_page(self, amazon_session, next_page_data):
+            self.layout = "json"
+            response = self.response(amazon_session, self.config.constants.TRANSACTION_DATA_URL,
+                json=dict(type="GetTransactions", **{k: next_page_data[k] for k in ("locale", "exclusiveStartKey", "widgetName")}),
+                headers={"Accept": "application/json", "Referer": self.config.constants.TRANSACTION_HISTORY_URL,
+                         "x-amzn-upx-token": next_page_data["token"]})
+            data = response.response.json()["displayResponse"]
+            transactions = self._parse_transaction_list(data["transactionsList"])
+            cursor = data.get("lastEvaluatedKey")
+            if data.get("hasMore") is True and not cursor:
+                self.stop_after = 'missing_cursor'
+            # Unlike upstream, an empty continuing page is not terminal evidence.
+            return transactions, dict(next_page_data, exclusiveStartKey=cursor) if cursor else None
 
         def _parse_transaction_list(self, records):
-            if any(len(row.get("orderData") or []) != 1 or not re.fullmatch(r"[+-]?\$[0-9,]+\.[0-9]{2}", str(row.get("formattedAmount", "")))
-                   for row in records):
-                self.qualified = False
-            result = super()._parse_transaction_list(records)
-            if len(result) != len(records):
-                self.qualified = False
+            if not isinstance(records, list) or len(records) > 1000:
+                raise CaptureStopped("schema_failure")
+            result, self.raw_observations = [], []
+            for row in records:
+                if not isinstance(row, dict):
+                    self.rejected += 1
+                    self.qualified = False
+                    continue
+                references = row.get("orderData")
+                references = references if isinstance(references, list) else []
+                ids = sorted(set(number for reference in references if isinstance(reference, dict)
+                    for number in re.findall(r"\b\d{3}-\d{7}-\d{7}\b", str(reference.get("orderDisplayString", "")))))
+                if len(ids) > 50:
+                    self.rejected += 1
+                    self.qualified = False
+                    continue
+                raw_amount = row.get("formattedAmount")
+                parsed_amount = re.fullmatch(r"([+-]?)\$([0-9,]+\.[0-9]{2})(?: ([A-Z]{3}))?", raw_amount) if isinstance(raw_amount, str) else None
+                currency = (parsed_amount[3] or ('USD' if urlsplit(self.config.constants.BASE_URL).hostname == 'www.amazon.com' else None)) if parsed_amount else None
+                amount = cents(parsed_amount[1] + parsed_amount[2].replace(',', '')) if parsed_amount else None
+                if amount is not None and abs(amount) > 2**63 - 1:
+                    amount = None
+                try:
+                    date = date_value(self.config.constants.parse_date(row.get("formattedDate"))) if isinstance(row.get("formattedDate"), str) else None
+                except Exception:
+                    date = None
+                payment = row.get("paymentMethodDisplayStringData")
+                payment = payment if isinstance(payment, dict) else {}
+                method = payment.get("paymentMethodName")
+                method = method.strip().lower() if isinstance(method, str) else ""
+                digits = payment.get("paymentMethodNumber")
+                digits = digits.get("lastDigits") if isinstance(digits, dict) else None
+                identity = "python:" + method + ":" + digits if re.fullmatch(r"[a-z0-9 -]{1,80}", method) and isinstance(digits, str) and re.fullmatch(r"\d{4}", digits) else None
+                status = {"Completed": "settled", "Settled": "settled", "Pending": "pending"}.get(row.get("status"), "unknown") if isinstance(row.get('status'), str) else 'unknown'
+                source_id = row.get("transactionId")
+                source_id = source_id if isinstance(source_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", source_id) else None
+                observation = dict(order_ids=ids, date=str(date) if date else None, signed_cents=amount,
+                                   currency=currency, status=status, payment_identity=identity, source_id=source_id)
+                self.raw_observations.append(observation)
+                valid = bool(len(ids) == 1 and len(references) == 1 and date and date <= dt.date.today() and amount and currency == 'USD' and identity and status == "settled")
+                if not valid:
+                    self.rejected += 1
+                    self.qualified = False
+                else:
+                    self.validated += 1
+                result.append(SimpleNamespace(completed_date=date, grand_total=Decimal(amount) / 100 if amount is not None else None,
+                    order_number=ids[0] if len(ids) == 1 else None, payment_method=method, payment_method_last_4=digits,
+                    bridge_pending=not valid))
             return result
 
         def _parse_transaction_form_tag(self, tag):
             from amazonauth.util import select
 
-            result, cursor = super()._parse_transaction_form_tag(tag)
             selectors = self.config.selectors
-            # The upstream parser can skip date groups or select only the first
-            # amount/reference. Qualify the observed form, not those fallbacks.
             rows = tag.select('div.apx-transactions-line-item-component-container')
-            if not rows or sorted(map(id, rows)) != sorted(id(t.parsed) for t in result):
+            if not rows or len(rows) > 1000:
                 raise ValueError("Unqualified transaction history layout")
+            controls_by_name = []
             for selector in (selectors.TRANSACTIONS_NEXT_PAGE_INPUT_STATE_SELECTOR,
                              selectors.TRANSACTIONS_NEXT_PAGE_INPUT_IE_SELECTOR):
                 controls = select(tag, selector)
                 if len(controls) != 1 or not controls[0].get('value'):
                     raise ValueError("Unqualified transaction history layout")
+                controls_by_name.append(controls[0])
             next_buttons = select(tag, selectors.TRANSACTIONS_NEXT_PAGE_INPUT_SELECTOR)
-            if len(next_buttons) > 1 or (next_buttons and not cursor):
+            if len(next_buttons) > 1 or (next_buttons and not next_buttons[0].get('name')):
                 raise ValueError("Unqualified transaction history layout")
-            for transaction in result:
-                row = transaction.parsed
+            cursor = {control['name']: control['value'] for control in controls_by_name} if next_buttons else None
+            if cursor is not None:
+                cursor[next_buttons[0]['name']] = ''
+            dates = {}
+            for group in select(tag, selectors.TRANSACTION_DATE_CONTAINERS_SELECTOR):
+                labels = select(group, selectors.FIELD_TRANSACTION_COMPLETED_DATE_SELECTOR)
+                container = group.find_next_sibling(selectors.TRANSACTIONS_CONTAINER_SELECTOR)
+                if container:
+                    for row in select(container, selectors.TRANSACTIONS_SELECTOR):
+                        dates[id(row)] = labels[0].get_text(strip=True) if len(labels) == 1 else None
+            records = []
+            for row in rows:
                 amounts = select(row, selectors.FIELD_TRANSACTION_GRAND_TOTAL_SELECTOR)
                 payments = select(row, selectors.FIELD_TRANSACTION_PAYMENT_METHOD_SELECTOR)
                 links = select(row, selectors.FIELD_TRANSACTION_ORDER_LINK_SELECTOR)
                 statuses = row.select(':scope > div:nth-child(2)')
-                if len(amounts) != 1 or len(payments) != 1 or len(links) != 1 or len(statuses) != 1:
-                    raise ValueError("Unqualified transaction history layout")
-                amount = amounts[0].get_text(strip=True)
-                link = urlsplit(links[0].get('href', ''))
-                number = transaction.order_number
-                status = statuses[0].get_text(' ', strip=True)
-                if (not re.fullmatch(r'[+-]?\$[0-9,]+\.[0-9]{2}', amount) or
-                        cents(amount.replace('$', '').replace(',', '')) != cents(transaction.grand_total) or
-                        not re.fullmatch(r'[A-Za-z0-9 -]+ \*{4}\d{4}', payments[0].get_text(strip=True)) or
-                        status not in ('Pending', 'Order #' + str(number)) or
-                        links[0].get_text(strip=True) != 'Order #' + str(number) or
-                        set(re.findall(r'\d{3}-\d{7}-\d{7}', row.get_text(' ', strip=True))) != {number} or
-                        link.scheme not in ('', 'https') or link.hostname not in (None, 'www.amazon.com') or
-                        parse_qs(link.query).get(self.config.constants.ORDER_ID_QUERY_PARAM) != [number]):
-                    raise ValueError("Unqualified transaction history layout")
-                transaction.bridge_pending = status == 'Pending'
-            return result, cursor
+                references = sorted(set(re.findall(r'\b\d{3}-\d{7}-\d{7}\b', row.get_text(' ', strip=True))))
+                status = statuses[0].get_text(' ', strip=True) if len(statuses) == 1 else None
+                known = len(links) == len(references) == 1
+                for link_tag in links:
+                    link = urlsplit(link_tag.get('href', ''))
+                    known = known and link.scheme in ('', 'https') and link.hostname in (None, 'www.amazon.com') and \
+                        parse_qs(link.query).get(self.config.constants.ORDER_ID_QUERY_PARAM) == references and \
+                        link_tag.get_text(strip=True) == 'Order #' + references[0]
+                method = re.fullmatch(r'([A-Za-z0-9 -]+) \*{4}(\d{4})', payments[0].get_text(strip=True)) if len(payments) == 1 else None
+                records.append(dict(formattedDate=dates.get(id(row)), formattedAmount=amounts[0].get_text(strip=True) if len(amounts) == 1 else None,
+                    orderData=[dict(orderDisplayString='Order #' + number) for number in references],
+                    status='Pending' if status == 'Pending' and known else 'Completed' if known and status == 'Order #' + references[0] else None,
+                    paymentMethodDisplayStringData=dict(paymentMethodName=method[1] if method else None,
+                        paymentMethodNumber=dict(lastDigits=method[2] if method else None))))
+            return self._parse_transaction_list(records), cursor
 
     page = ObservedPage(session.config)
     url = session.config.constants.TRANSACTION_HISTORY_URL
@@ -259,8 +416,20 @@ def payment_history(session, days, order_id=None):
     previous_oldest = None
     # Bank parents at the lookback edge can match source events 14 days earlier.
     cutoff = dt.date.today() - dt.timedelta(days=days + 14)
-    for _ in range(20):
-        loaded, cursor = page.get_page(session, url, cursor)
+    stop_reason = "source_terminal"
+    for index in range(20):
+        stage = ("order_ledger" if order_id else "global") + ("_continuation" if index else "_bootstrap")
+        capture.data["terminal_stage"] = stage
+        page.status, page.layout, page.raw_observations, page.rejected, page.validated = None, "unknown", None, 0, 0
+        page.stop_after = None
+        try:
+            capture.check_deadline()
+            loaded, cursor = page.get_page(session, url, cursor)
+        except Exception as error:
+            capture.failure(error)
+            payment_diagnostic(capture, page.status, page.layout)
+            raise
+        page_rows = []
         for transaction in loaded:
             date = date_value(value(transaction, "completed_date"))
             amount = cents(value(transaction, "grand_total"))
@@ -268,7 +437,7 @@ def payment_history(session, days, order_id=None):
             method = value(transaction, "payment_method") or ""
             last4 = value(transaction, "payment_method_last_4")
             method = re.sub(r"\s*\*+\s*\d+.*$", "", method).strip().lower()
-            identity = "python:" + method + ":" + str(last4) if method and re.fullmatch(r"\d{4}", str(last4)) else None
+            identity = "python:" + method + ":" + str(last4) if re.fullmatch(r"[a-z0-9 -]{1,80}", method) and re.fullmatch(r"\d{4}", str(last4)) else None
             facts = [number, str(date), amount, identity]
             key = hashlib.sha256(json.dumps(facts, separators=(",", ":")).encode()).hexdigest()
             valid = bool(date and amount and re.fullmatch(r"\d{3}-\d{7}-\d{7}", str(number)) and identity and
@@ -276,11 +445,34 @@ def payment_history(session, days, order_id=None):
             events.append({"key": key, "order_id": number, "date": str(date) if date else None,
                            "signed_cents": amount, "payment_identity": identity, "currency": "USD",
                            "complete": valid, "source": "python"})
+            page_rows.append(dict(order_ids=[number] if number else [], date=str(date) if date else None,
+                signed_cents=amount, currency="USD" if urlsplit(session.config.constants.BASE_URL).hostname == "www.amazon.com" else None,
+                status="pending" if value(transaction, "bridge_pending") else "settled", payment_identity=identity, source_id=None))
+        rows = page.raw_observations if page.raw_observations is not None else page_rows
+        capture.retain(rows, history_key, stage)
+        capture.data["page_count"] += 1
+        validated = page.validated
+        capture.data["validated_rows"] += validated
+        capture.data["rejected_rows"] += page.rejected
+        capture.data.update(health="loaded", stop_reason="source_terminal" if not cursor else
+                            "intentional_first_page" if capture.data['mode'] == 'first_page' else "continuing")
+        if not page.qualified:
+            capture.failure(CaptureStopped('schema_failure'))
+        elif page.stop_after:
+            capture.failure(CaptureStopped(page.stop_after))
+        payment_diagnostic(capture, page.status, page.layout, validated, page.rejected)
+        if not page.qualified:
+            raise CaptureStopped("schema_failure")
+        if page.stop_after:
+            raise CaptureStopped(page.stop_after)
         if not cursor:
+            break
+        if capture.data["mode"] == "first_page":
+            stop_reason = "intentional_first_page"
             break
         signature = json.dumps(cursor, sort_keys=True)
         if signature in seen:
-            raise ValueError("Repeated transaction cursor")
+            raise CaptureStopped("repeated_cursor")
         seen.add(signature)
         if not order_id:
             # Rows can be reordered within a page. Require newest-first page
@@ -289,17 +481,22 @@ def payment_history(session, days, order_id=None):
             dates = [date_value(value(t, 'completed_date')) for t in loaded]
             if (any(d is None for d in dates) or
                     (previous_oldest and dates and max(dates) > previous_oldest)):
-                raise ValueError("Unordered transaction history")
+                raise CaptureStopped("unordered_history")
             if dates:
                 previous_oldest = min(dates)
-                if max(dates) < cutoff:
+                if index > 0 and max(dates) < cutoff:
+                    stop_reason = "date_boundary"
                     break
     else:
-        raise ValueError("Transaction page bound")
+        raise CaptureStopped("page_budget")
+    if not order_id:
+        capture.data["coverage"] = ("exhausted" if stop_reason == "source_terminal" else
+                                    "requested_range" if stop_reason == "date_boundary" else "partial")
+    capture.data["stop_reason"] = stop_reason
     if not page.qualified:
         # Qualification belongs to the retrieval, not just its rows: an unknown
         # empty layout must not look like a successfully observed empty ledger.
-        raise ValueError("Unqualified transaction history layout")
+        raise CaptureStopped("schema_failure")
     counts = {}
     for event in events:
         counts[event["key"]] = counts.get(event["key"], 0) + 1
@@ -496,6 +693,12 @@ def create_session(config_path, interactive=False, browser_login=False):
             # Covers direct form/image requests and every redirect, not just the
             # public AmazonSession.request wrapper. No unlimited network waits.
             kwargs["timeout"] = (10, 30)
+            capture = getattr(self.bridge_session, 'bridge_capture', None)
+            if capture:
+                from urllib3.util import Timeout
+                capture.check_deadline()
+                remaining = capture.deadline - time.monotonic()
+                kwargs['timeout'] = Timeout(total=max(0.001, remaining), connect=min(10, max(0.001, remaining)), read=min(30, max(0.001, remaining)))
             kwargs["verify"] = True
             kwargs["proxies"] = {}
             return super().send(request, **kwargs)
@@ -509,8 +712,10 @@ def create_session(config_path, interactive=False, browser_login=False):
             client = super()._create_session()
             # Ignore ambient proxy/CA settings and .netrc authentication.
             client.trust_env = False
-            client.mount("https://", AmazonOnlyAdapter())
-            client.mount("http://", AmazonOnlyAdapter())
+            adapter = AmazonOnlyAdapter()
+            adapter.bridge_session = self
+            client.mount("https://", adapter)
+            client.mount("http://", adapter)
             return client
 
         def _process_forms(self, response):
@@ -543,8 +748,10 @@ def create_session(config_path, interactive=False, browser_login=False):
                            debug=False, auth_forms=forms, **credentials)
 
 
-def load_history(config_path, look_back_days, account_only=False, transaction_evidence=False, outcomes=None, cancellations=None):
+def load_history(config_path, look_back_days, account_only=False, transaction_evidence=False, outcomes=None, cancellations=None, capture=None):
     session = create_session(config_path)
+    capture = capture or PaymentCapture(look_back_days, requested=transaction_evidence)
+    session.bridge_capture = capture
     config = session.config
     orders_class = getattr(importlib.import_module("amazonorders.orders"), "AmazonOrders")
     auth_errors = importlib.import_module("amazonauth.exception")
@@ -601,13 +808,16 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
             recent_complete = True
             try:
                 recent = payment_history(session, look_back_days)
-            except (LoginRequired, TransactionLoadFailure):
+            except (LoginRequired, TransactionLoadFailure, CaptureStopped, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
                 raise
-            except Exception:
-                recent = []  # Existing display records remain usable, without payment authority.
-                recent_complete = False
-                if outcomes is not None:
-                    outcomes['payments'] = 'failed'
+            except Exception as error:
+                capture.failure(error)
+                raise CaptureStopped(capture.data['stop_reason']) from error
+            if capture.data['mode'] == 'first_page':
+                outcomes['payments'] = 'partial'
+                for order in history:
+                    order.bridge_purchase_eligible = value(order, 'order_number') in seen
+                return history
             by_id = {value(order, "order_number"): order for order in history}
             for event in recent:
                 number = event["order_id"]
@@ -624,7 +834,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         detail_attempts += 1
                         try:
                             by_id[number] = orders.get_order(number)
-                        except LoginRequired:
+                        except (LoginRequired, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
                             raise
                         except Exception:
                             pass  # Event-only record: missing original facts stay unknown.
@@ -637,12 +847,11 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         ledger = payment_history(session, look_back_days, number)
                         complete = bool(ledger) and all(e["complete"] and e["order_id"] == number for e in ledger)
                         charges = [e for e in ledger if (e["signed_cents"] or 0) < 0]
-                    except (LoginRequired, TransactionLoadFailure):
+                    except (LoginRequired, TransactionLoadFailure, CaptureStopped, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
                         raise
-                    except Exception:
-                        if outcomes is not None:
-                            outcomes['payments'] = 'failed'
-                        pass
+                    except Exception as error:
+                        capture.failure(error)
+                        raise CaptureStopped(capture.data['stop_reason']) from error
                 # A single charge in each source can corroborate despite date
                 # differences. Never collapse repeated occurrences within a source.
                 observed_charges = [e for e in observed if (e["signed_cents"] or 0) < 0]
@@ -689,6 +898,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     order.bridge_payment_events = combined
                     order.bridge_payments_complete = complete
             history = list(by_id.values())
+            capture.data['order_ledgers_complete'] = all(value(o, 'bridge_payments_complete') is True for o in history if value(o, 'order_number') in seen)
         for order in history:
             eligible = value(order, "order_number") in seen
             if isinstance(order, dict):
@@ -696,9 +906,10 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
             else:
                 order.bridge_purchase_eligible = eligible
         return history
-    except TransactionLoadFailure as error:
+    except (TransactionLoadFailure, CaptureStopped) as error:
+        capture.failure(error)
         if outcomes is not None:
-            outcomes['payments'] = 'failed'
+            outcomes['payments'] = 'partial' if capture.observations else 'failed'
             # Never publish a partly traversed payment ledger as a successful part.
             for order in history:
                 if isinstance(order, dict):
@@ -710,7 +921,9 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     order.bridge_payments_complete = False
                     order.bridge_purchase_eligible = value(order, 'order_number') in seen
             error.orders = history if outcomes['orders'] == 'success' else []
-        raise
+        if isinstance(error, TransactionLoadFailure):
+            raise
+        return history
     except auth_errors.AmazonAuthRedirectError as error:
         raise LoginRequired("Amazon sign-in is required") from error
     except auth_errors.AmazonAuthSignInError as error:
@@ -754,12 +967,13 @@ def history_records(history, look_back_days, outcomes=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Emit amazon-orders history as schema-v1 JSON.")
+    parser = argparse.ArgumentParser(description="Emit amazon-orders history as schema-v3 JSON.")
     parser.add_argument("--config-path", required=True)
     parser.add_argument("--look-back-days", type=int, default=30)
     parser.add_argument("--account-only", action="store_true", help="Exclude other Amazon Household members' orders.")
     parser.add_argument("--transaction-evidence", action="store_true", help="Retrieve bounded payment events in this authenticated session.")
-    parser.add_argument("--outcomes-v2", action="store_true", help="Request independent retrieval outcomes.")
+    parser.add_argument("--capture-mode", choices=("history", "first_page"), default="history")
+    parser.add_argument("--timeout-seconds", type=int, default=300, help="Hard caller budget; reserve time for result serialization.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Verify package/schema without fetching account data.")
     mode.add_argument("--login", action="store_true", help="Interactive password/OTP login with the bridge's network restrictions.")
@@ -789,23 +1003,23 @@ def main(argv=None):
             return 0
         if args.look_back_days <= 0:
             raise ValueError("look-back-days must be positive")
-        outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'} if args.outcomes_v2 else None
-        cancellations = {} if args.outcomes_v2 else None
-        history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations)
-        envelope = {'schema_version': 2 if outcomes is not None else SCHEMA_VERSION,
-                    'orders': history_records(history, args.look_back_days, outcomes)}
-        if outcomes is not None:
-            envelope['outcomes'] = outcomes
-            envelope['cancellations'] = [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]
+        outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'}
+        cancellations = {}
+        capture = PaymentCapture(args.look_back_days, args.capture_mode, args.transaction_evidence, args.timeout_seconds)
+        history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations, capture)
+        envelope = {'schema_version': SCHEMA_VERSION, 'orders': history_records(history, args.look_back_days, outcomes),
+                    'outcomes': outcomes, 'payment_capture': capture.data, 'payment_observations': capture.rows(),
+                    'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]}
         print(json.dumps(envelope, default=str, separators=(",", ":")))
         return 0
     except LoginRequired:
         print("Amazon login required; use --login or the optional --browser-login with the same --config-path; unattended browser/CAPTCHA flows are disabled", file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE
     except TransactionLoadFailure as error:
-        if args.outcomes_v2 and hasattr(error, 'orders'):
+        if hasattr(error, 'orders'):
             try:
-                print(json.dumps({'schema_version': 2, 'outcomes': outcomes,
+                print(json.dumps({'schema_version': SCHEMA_VERSION, 'outcomes': outcomes,
+                                  'payment_capture': capture.data, 'payment_observations': capture.rows(),
                                   'orders': history_records(error.orders, args.look_back_days, outcomes),
                                   'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]},
                                  default=str, separators=(',', ':')))

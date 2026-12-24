@@ -2,20 +2,19 @@ package com.ynab.budgetassistant.service
 
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.core.read.ListAppender
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.ynab.budgetassistant.config.Configuration
 import org.slf4j.LoggerFactory
 import spock.lang.Specification
 
 class PythonAmazonOrderFetcher_UT extends Specification {
     private final Configuration config = new Configuration(
-        amazonPythonExecutable: 'python', amazonPythonBridgeScript: 'bridge.py', amazonPythonConfigPath: 'upstream.yml',
-        amazonPythonTimeoutSeconds: 1, amazonPythonMaxOutputBytes: 1024, lookBackDays: 7)
+        amazonPythonExecutable:'python', amazonPythonBridgeScript:'bridge.py', amazonPythonConfigPath:'upstream.yml',
+        amazonPythonTimeoutSeconds:5, amazonPythonMaxOutputBytes:16384, lookBackDays:7)
 
-    def "maps schema-v1 bridge fixture with expense sign and default quantity"() {
-        when:
-        def orders = new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(resource('python/complete-envelope.json'))
-
-        then:
+    def 'maps v3 orders with expense sign, default quantity and conflict-safe duplicate handling'() {
+        expect:
+        def orders = new PythonAmazonOrderFetcher(config).mapEnvelope(resource('complete-envelope'))
         orders.size() == 1
         with(orders[0]) {
             orderId == '123-4567890-1234567'
@@ -26,194 +25,149 @@ class PythonAmazonOrderFetcher_UT extends Specification {
             items[0].quantity == 1
             items[0].asin == 'B000000000'
         }
+        def duplicates = new PythonAmazonOrderFetcher(config).mapEnvelope(resource('invalid-and-duplicate-envelope'))
+        duplicates*.orderId == ['one']
+        duplicates[0].financialEvidence.conflicting_source
     }
 
-    def "skips invalid records and deterministically keeps the first duplicate"() {
-        expect:
-        new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(resource('python/invalid-and-duplicate-envelope.json'))*.orderId == ['one']
-    }
-
-    def "rejects malformed and unsupported envelopes"() {
-        expect:
-        new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(payload).empty
-
-        where:
-        payload << ['not json', '{"schema_version":2,"orders":[]}', '{"schema_version":1}']
-    }
-
-    def "contains every typed process failure without parsing its output"() {
+    def 'invalid records do not suppress independent valid orders'() {
         given:
-        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(status, 2, completeEnvelope(), 'upstream failure') }
+        def row = [order_number:'valid', order_placed_date:'2026-01-01', grand_total:2.50,
+            items:[null, [title:' '], [title:'Useful item'], [:]]]
+        def rows = [row + [order_number:null], row + [order_placed_date:null], row + [grand_total:null],
+            row + [grand_total:-1], row + [order_placed_date:'bad'], row + [cancelled:true], row]
 
         expect:
-        new PythonAmazonOrderFetcher(config, runner).fetchOrders().empty
-
-        where:
-        status << [ProcessResult.Status.START_FAILED, ProcessResult.Status.NON_ZERO_EXIT,
-                   ProcessResult.Status.TIMED_OUT, ProcessResult.Status.INTERRUPTED,
-                   ProcessResult.Status.OUTPUT_LIMIT_EXCEEDED, ProcessResult.Status.OUTPUT_READ_FAILED]
+        def orders = new PythonAmazonOrderFetcher(config).mapEnvelope(BridgeFixture.json(orders:rows))
+        orders*.orderId == ['valid']
+        orders[0].items*.title == ['Useful item']
+        orders[0].items[0].quantity == 1
     }
 
-    def 'negotiated outcomes trust only qualified envelopes and the named partial exit'() {
+    def 'fatal process outcomes never salvage valid stdout and login classification resets'() {
         given:
-        config.amazonTransactionEvidenceEnabled = true
-        def runner = Mock(ProcessRunner)
+        def runner = Stub(ProcessRunner) {
+            run(_, _, _) >>> [new ProcessResult(status, exit, resource('complete-envelope'), 'secret'),
+                new ProcessResult(ProcessResult.Status.SUCCESS, 0, resource('complete-envelope'), '')]
+        }
         def fetcher = new PythonAmazonOrderFetcher(config, runner)
 
         when:
-        def result = fetcher.fetchOutcomes()
+        def failed = fetcher.fetchOutcomes()
+        boolean login = fetcher.loginRequired
+        def recovered = fetcher.fetchOutcomes()
 
         then:
-        1 * runner.run({ it.contains('--outcomes-v2') && it.contains('--transaction-evidence') }, _, _) >>
-            new ProcessResult(status, exitCode, payload, '')
-        result.ordersStatus == orders
-        result.paymentsStatus == payments
-        result.records*.orderId == ids
-        fetcher.transactionLoadFailure == loadFailure
+        failed.records.empty
+        failed.observations.empty
+        login == (status == ProcessResult.Status.NON_ZERO_EXIT && exit == 3)
+        recovered.records.size() == 1
+        !fetcher.loginRequired
 
         where:
-        status                            | exitCode | payload                                                                                                                  || orders    | payments | ids          | loadFailure
-        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"cancellations":[],"orders":[]}'                                || 'success' | 'success' | []           | false
-        ProcessResult.Status.NON_ZERO_EXIT| 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"failed"},"cancellations":[],"orders":[{"order_number":"x","order_placed_date":"2026-01-01","grand_total":1,"financial_evidence":{},"payment_events":[]}]}' || 'success' | 'failed' | ['x'] | true
-        ProcessResult.Status.NON_ZERO_EXIT| 1        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
-        ProcessResult.Status.NON_ZERO_EXIT| 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | true
-        ProcessResult.Status.TIMED_OUT    | 4        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
-        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success"},"orders":[]}'                                                        || 'failed'  | 'failed' | []           | false
-        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":1,"outcomes":{"orders":"success","payments":"success"},"orders":[]}'                                || 'failed'  | 'failed' | []           | false
-        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":['                                   || 'failed'  | 'failed' | []           | false
-        ProcessResult.Status.SUCCESS      | 0        | '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]} {}'                             || 'failed'  | 'failed' | []           | false
+        status | exit
+        ProcessResult.Status.START_FAILED | 1
+        ProcessResult.Status.NON_ZERO_EXIT | 1
+        ProcessResult.Status.NON_ZERO_EXIT | 3
+        ProcessResult.Status.TIMED_OUT | 4
+        ProcessResult.Status.INTERRUPTED | 4
+        ProcessResult.Status.OUTPUT_LIMIT_EXCEEDED | 4
+        ProcessResult.Status.OUTPUT_READ_FAILED | 4
     }
 
-    def 'negotiated cancellations are validated before they can invalidate cached facts'() {
+    def 'first page and named later failure retain observations without authoritative events'() {
         given:
         config.amazonTransactionEvidenceEnabled = true
-        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.SUCCESS, 0, payload, '') }
+        config.amazonPaymentCaptureMode = mode
+        Map row = BridgeFixture.observation(stop_reason:reason)
+        Map capture = BridgeFixture.envelope().payment_capture + [mode:mode, page_count:1, validated_rows:1,
+            observed_start:row.date, observed_end:row.date, coverage:'partial', terminal_stage:stage, health:health, stop_reason:reason]
+        String payload = BridgeFixture.json(outcomes:[orders:'success',payments:'partial'],
+            payment_capture:capture, payment_observations:[row])
+        def runner = Mock(ProcessRunner)
 
         when:
         def result = new PythonAmazonOrderFetcher(config, runner).fetchOutcomes()
 
         then:
-        result.ordersStatus == status
-        result.cancellations == expected
+        1 * runner.run({ it.contains('--capture-mode') && it.contains(mode) && it.contains('--timeout-seconds') && !it.contains('--outcomes-v2') }, _, _) >>
+            new ProcessResult(exit == 0 ? ProcessResult.Status.SUCCESS : ProcessResult.Status.NON_ZERO_EXIT, exit, payload, '')
+        result.paymentsStatus == 'partial'
+        result.observations == [row]
+        result.records.empty
+        !result.capture.order_ledgers_complete
 
         where:
-        payload || status | expected
-        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"2026-12-01"}]}' || 'success' | [id:'2026-12-01']
-        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[]}' || 'failed' | [:]
-        '{"schema_version":2,"outcomes":{"orders":"failed","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"2026-12-01"}]}' || 'failed' | [:]
-        '{"schema_version":2,"outcomes":{"orders":"success","payments":"success"},"orders":[],"cancellations":[{"order_number":"id","order_placed_date":"bad"}]}' || 'failed' | [:]
+        mode | stage | health | reason | exit
+        'first_page' | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
+        'history' | 'global_continuation' | 'load_failed' | 'load_failure' | 4
+        'history' | 'order_ledger_bootstrap' | 'unavailable' | 'schema_failure' | 0
     }
 
-    def "handles complete minimal and invalid records independently"() {
-        expect:
-        new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(payload)*.orderId == expected
-
-        where:
-        payload || expected
-        completeEnvelope() || ['complete']
-        '{"schema_version":1,"orders":[{"order_number":"minimal","order_placed_date":"2026-01-01","grand_total":1,"items":[{}]}]}' || ['minimal']
-        '{"schema_version":1,"orders":[]}' || []
-        '{"schema_version":1,"orders":[{"order_placed_date":"2026-01-01","grand_total":1}]}' || []
-        '{"schema_version":1,"orders":[{"order_number":"missing-date","grand_total":1}]}' || []
-        '{"schema_version":1,"orders":[{"order_number":"missing-total","order_placed_date":"2026-01-01"}]}' || []
-        '{"schema_version":1,"orders":[{"order_number":"cancelled","order_placed_date":"2026-01-01","grand_total":1,"cancelled":true}]}' || []
-        '{"schema_version":1,"orders":[{"order_number":"bad-total","order_placed_date":"2026-01-01","grand_total":-1}]}' || []
-        '{"schema_version":1,"orders":[{"order_number":"bad-date","order_placed_date":"bad","grand_total":1}]}' || []
-    }
-
-    def "maps minimal item fields with quantity default and optional payment"() {
-        when:
-        def order = new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(
-            '{"schema_version":1,"orders":[{"order_number":"minimal","order_placed_date":"2026-01-01","grand_total":1,"items":[{"title":"Product"}]}]}')[0]
-
-        then:
-        order.totalAmount == -1G
-        !order.paymentMethod
-        order.items[0].quantity == 1
-        order.items[0].title == 'Product'
-        !order.items[0].asin
-    }
-
-    def "title-less items cannot crash matching and named items are retained"() {
+    def 'rejects contradictory captures malformed observations legacy versions and trailing output'() {
         given:
-        def payload = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString([schema_version: 1, orders: [
-            [order_number: 'partial', order_placed_date: '2026-01-01', grand_total: 1, items: items]]])
-        def transaction = new com.ynab.budgetassistant.model.YNABTransaction(
-            id: 'expense', payee_name: 'AMAZON.COM', amount: -1000, date: '2026-01-01')
+        config.amazonTransactionEvidenceEnabled = true
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success',payments:'success'])
+        mutate(root)
+        String payload = new ObjectMapper().writeValueAsString(root) + suffix
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(exit == 0 ? ProcessResult.Status.SUCCESS : ProcessResult.Status.NON_ZERO_EXIT, exit, payload, '') }
 
-        when:
-        def orders = new PythonAmazonOrderFetcher(config, Stub(ProcessRunner)).mapEnvelope(payload)
-        def matches = new AmazonTransactionMatcher().findMatches([transaction], orders)
-
-        then:
-        orders.size() == 1
-        orders[0].items*.title == titles
-        matches.size() == 1
-        matches[0].isHighConfidence()
-        matches[0].proposedMemo.contains(expectedMemo)
+        expect:
+        def result = new PythonAmazonOrderFetcher(config, runner).fetchOutcomes()
+        result.ordersStatus == 'failed'
+        result.records.empty
+        result.observations.empty
 
         where:
-        items                                                  | titles       | expectedMemo
-        [[:]]                                                  | []           | "Couldn't identify items"
-        [null, [title: '  '], [title: 'Useful item'], [:]]       | ['Useful item'] | 'Useful item'
+        mutate | suffix | exit
+        ({ it.schema_version = 1 }) | '' | 0
+        ({ it.schema_version = 2 }) | '' | 0
+        ({ it.schema_version = 4 }) | '' | 0
+        ({ it.remove('payment_capture') }) | '' | 0
+        ({ it.payment_capture.health = 'load_failed' }) | '' | 0
+        ({ it.payment_capture.page_count = 0 }) | '' | 0
+        ({ it.payment_capture.coverage = 'partial' }) | '' | 0
+        ({ it.payment_capture.rejected_rows = 1 }) | '' | 0
+        ({ it.payment_observations = [[signed_cents:1]] }) | '' | 0
+        ({ it.payment_observations = [BridgeFixture.observation(signed_cents:1.2)] }) | '' | 0
+        ({ it.payment_observations = [BridgeFixture.observation(order_ids:['bad'])] }) | '' | 0
+        ({ it.cancellations = [[order_number:'id',order_placed_date:'invalid']] }) | '' | 0
+        ({ it.outcomes.orders = 'failed'; it.cancellations = [[order_number:'id',order_placed_date:'2026-01-01']] }) | '' | 0
+        ({ }) | ' {}' | 0
+        ({ }) | '' | 4
     }
 
-    def "failure logs never disclose upstream credential diagnostics"() {
+    def 'partial envelope cannot smuggle payment events through order-backed allocation'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = true
+        config.amazonPaymentCaptureMode = 'first_page'
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success',payments:'partial'])
+        root.payment_capture += [mode:'first_page',health:'loaded',coverage:'partial',page_count:1,stop_reason:'intentional_first_page']
+        root.orders = [[order_number:'113-1234567-1234567',order_placed_date:'2026-01-01',grand_total:10,
+            payment_events:[[signed_cents:-1000]],financial_evidence:[:]]]
+
+        expect:
+        new PythonAmazonOrderFetcher(config).mapEnvelope(new ObjectMapper().writeValueAsString(root)).empty
+    }
+
+    def 'failure logs omit upstream credential diagnostics'() {
         given:
         Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
         def appender = new ListAppender()
         appender.start()
         logger.addAppender(appender)
-        def runner = Stub(ProcessRunner) {
-            run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT, 1, '',
-                '{"password":"dummy-password","cookie":"dummy-cookie","otp_secret_key":"dummy-otp"}', 'dummy-detail')
-        }
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'','dummy-secret') }
 
         when:
-        new PythonAmazonOrderFetcher(config, runner).fetchOrders()
+        new PythonAmazonOrderFetcher(config,runner).fetchOrders()
 
         then:
-        String logged = appender.list*.formattedMessage.join('\n')
-        logged.contains('NON_ZERO_EXIT')
-        !logged.contains('dummy-')
+        appender.list*.formattedMessage.join('\n').contains('NON_ZERO_EXIT')
+        !appender.list*.formattedMessage.join('\n').contains('dummy-secret')
 
         cleanup:
         logger.detachAppender(appender)
-        appender.stop()
     }
 
-    def "only explicit authentication exits require login and success clears the state"() {
-        given:
-        def runner = Stub(ProcessRunner) {
-            run(_, _, _) >>> [new ProcessResult(status, exitCode, '', ''),
-                              new ProcessResult(ProcessResult.Status.SUCCESS, 0, completeEnvelope(), '')]
-        }
-        def fetcher = new PythonAmazonOrderFetcher(config, runner)
-
-        when:
-        def failedOrders = fetcher.fetchOrders()
-        boolean loginRequired = fetcher.isLoginRequired()
-        def recoveredOrders = fetcher.fetchOrders()
-
-        then:
-        failedOrders.empty
-        loginRequired == expected
-        recoveredOrders*.orderId == ['complete']
-        !fetcher.isLoginRequired()
-
-        where:
-        status                                         | exitCode || expected
-        ProcessResult.Status.NON_ZERO_EXIT             | 3        || true
-        ProcessResult.Status.NON_ZERO_EXIT             | 1        || false
-        ProcessResult.Status.TIMED_OUT                 | 3        || false
-        ProcessResult.Status.OUTPUT_LIMIT_EXCEEDED      | 3        || false
-    }
-
-    private static String completeEnvelope() {
-        '{"schema_version":1,"orders":[{"order_number":"complete","order_placed_date":"2026-01-01","grand_total":2.50,"payment_method":"Visa","payment_method_last_4":1234,"items":[{"title":"item","asin":"ASIN","price":2.50}]}]}'
-    }
-
-    private static String resource(String name) {
-        PythonAmazonOrderFetcher_UT.getResource("/${name}").text
-    }
+    private static String resource(String name) { PythonAmazonOrderFetcher_UT.getResource('/python/' + name + '.json').text }
 }

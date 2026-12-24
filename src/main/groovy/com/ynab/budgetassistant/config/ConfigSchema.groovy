@@ -13,7 +13,7 @@ class ConfigSchema {
     static final Map RETAILERS = [
         amazon:[enabled:Boolean, email:String, email_password:String, forward_from_address:String, csv_file_path:String,
             order_fetcher:String, enrichment:String, journal_file:String, payment_accounts:Map,
-            categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean], refund_email_evidence:[enabled:Boolean],
+            categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean, capture_mode:String], refund_email_evidence:[enabled:Boolean],
             transaction_load_backoff:[max_hours:Integer], cache:[enabled:Boolean, retention_days:Integer],
             python:[executable:String, bridge_script:String, config_path:String, include_household_orders:Boolean,
                 timeout_seconds:Number, max_output_bytes:Number], imap_host:String, imap_port:Number],
@@ -66,6 +66,10 @@ class ConfigSchema {
             throw new IllegalArgumentException("Configuration migration required: ${path} uses legacy application properties. Run ${quotedScript} --input '${path.replace("'", "'\\''")}' --output '<new-config-path>' --legacy-working-directory '<old-working-directory>' --check, then --apply; see CONFIG_MIGRATION.md and use scripts/migrate-config.bat on Windows. In a source checkout run ./gradlew installDist first.")
         }
         validateKeys(config, VERSION_TWO, '')
+        def evidence = config.retailers?.amazon?.transaction_evidence
+        if (evidence instanceof Map && evidence.containsKey('capture_mode') && !(evidence.capture_mode in ['history','first_page'])) {
+            throw new IllegalArgumentException('retailers.amazon.transaction_evidence.capture_mode must be history or first_page')
+        }
         def cache = config.retailers?.amazon?.cache
         if (cache instanceof Map) {
             if (cache.containsKey('enabled') && !(cache.enabled instanceof Boolean)) {

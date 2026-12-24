@@ -40,12 +40,16 @@ class AmazonEnrichment {
             if (financial) learn(state,ynab)
             Map byOrder = [:]
             Set conflicts = [] as Set
-            orders.findAll { !it.isReturn }.groupBy { it.orderId }.each { id, copies ->
+            orders.findAll { !it.isReturn && it.orderId }.groupBy { it.orderId }.each { id, copies ->
                 AmazonOrder best = copies.find { it.financialEvidence } ?: copies[0]
                 if (copies.any { it.financialEvidence.conflicting_source || (it != best && conflicting(best,it)) }) conflicts << id
                 byOrder[id] = best
             }
             List<Map> events = orders.collectMany { it.paymentEvents ?: [] }.collect { new LinkedHashMap(it) }
+            List<Map> observations = orders.collectMany { it.paymentObservations ?: [] }
+            observations.each { row ->
+                stats.preview << [reason:'payment_observation_only', observation:row]
+            }
             events.each { event ->
                 String orderDate = byOrder[event.order_id]?.orderDate
                 if (orderDate && event.signed_cents < 0) event.matching_dates = ((event.matching_dates ?: []) + [orderDate]).unique()
@@ -183,6 +187,15 @@ class AmazonEnrichment {
                 YNABTransaction tx = pair.tx
                 AmazonOrder order = pair.order
                 Map event = pair.event
+                Map compared = event?.order_id ? event : [order_id:order.orderId, date:order.orderDate,
+                    signed_cents:tx.amount != null && tx.amount % 10 == 0 ? tx.amount.intdiv(10) : null,
+                    payment_identity:order.financialEvidence.payment_identity, source:'order']
+                if (observations.any { row -> AmazonPaymentObservations.conflicts(row, compared) &&
+                    !events.any { it.order_id == compared.order_id && it.complete == true && !duplicated.contains(it.key) &&
+                        it.competition_only != true && AmazonPaymentObservations.corroborates(row, it) } }) {
+                    stats.preview << [transaction_id:tx.id,reason:'conflicting_payment_observation']
+                    return
+                }
                 LOG.info('Amazon match accepted: ref={} basis={} dry_run={}',ItemClassificationService.fingerprint(tx.id).take(16),
                     event.order_only ? 'order_only' : 'payment',dryRun)
                 String key = config.ynabBudgetId + '/' + tx.id

@@ -1291,8 +1291,9 @@ class AmazonEnrichment_IT extends Specification {
         order.paymentEvents = [currentEvent]
         String oldId = '114-1111111-2222222'
         Map oldEvent = AmazonFixture.event(sign * 6500L,'old') + [order_id:oldId,date:'2026-11-19',competition_only:true]
-        def historical = new PythonAmazonOrderFetcher(config).mapEnvelope(json.writeValueAsString([
-            schema_version:1,orders:[[order_number:oldId,payment_events:[oldEvent]]]
+        config.amazonTransactionEvidenceEnabled = true
+        def historical = new PythonAmazonOrderFetcher(config).mapEnvelope(BridgeFixture.json([
+            outcomes:[orders:'success',payments:'success'],orders:[[order_number:oldId,payment_events:[oldEvent]]]
         ])).first()
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction('tx',sign * 65000L))
 
@@ -1662,6 +1663,59 @@ Order #113-8849250-2919462
         provider | name     | url
         'jev'    | 'Jev'    | 'https://console.typesafe.ai/billing'
         'openai' | 'OpenAI' | 'https://platform.openai.com/settings/organization/billing/overview'
+    }
+
+    def 'observations alone cannot associate memos categories splits or refunds in #mode for #amount'() {
+        given:
+        config.amazonEnrichment = mode
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction('tx', amount))
+        Map before = new LinkedHashMap(remote.tx)
+        def row = BridgeFixture.observation(order_ids:[AmazonFixture.order().orderId], date:remote.tx.date,
+            signed_cents:amount.intdiv(10))
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],
+            [new AmazonOrder(paymentObservations:[row])], ynab, false)
+
+        then:
+        writes.empty
+        remote.tx == before
+        result.preview.any { it.reason == 'payment_observation_only' }
+        !result.preview.any { it.changes }
+
+        where:
+        mode | amount
+        'memo_only' | -65000L
+        'memo_only' | 3410L
+        'item_categories' | -65000L
+        'item_categories' | 3410L
+    }
+
+    def 'observations veto conflicts without breaking independently qualified #basis writes for #change'() {
+        given:
+        def order = basis == 'order' ? orderBased() : AmazonFixture.order()
+        if (basis == 'payment') order.paymentEvents = [AmazonFixture.event()]
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        Map row = BridgeFixture.observation(order_ids:[order.orderId],date:order.orderDate,signed_cents:-6500L)
+        if (change == 'card') row.payment_identity = 'python:visa:9876'
+        if (change == 'pending') row.status = 'pending'
+        if (change == 'unknown') row.status = 'unknown'
+        if (change == 'multiple') row.order_ids = [order.orderId,'999-1111111-2222222'].sort()
+        if (change == 'equal_competitor') row.order_ids = ['999-1111111-2222222']
+        if (change == 'duplicates') row += [multiplicity:2,ambiguous:true]
+        if (change == 'missing_amount') row.signed_cents = null
+        order.paymentObservations = [row]
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == (change == 'corroborates' ? 1 : 0)
+        if (change == 'corroborates') assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+        else assert result.preview.any { it.reason == 'conflicting_payment_observation' }
+
+        where:
+        [basis,change] << [['order','payment'],['corroborates','card','pending','unknown','multiple','equal_competitor','duplicates','missing_amount']].combinations()
     }
 
     private static AmazonOrder orderBased() {

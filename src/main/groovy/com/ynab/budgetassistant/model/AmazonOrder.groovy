@@ -18,6 +18,7 @@ class AmazonOrder {
     // Additive evidence, never populated from display-default getters.
     Map financialEvidence = [:]
     List<Map> paymentEvents = []
+    List<Map> paymentObservations = []
     Map refundEvidence = [:]
     String sourceOccurrence
     // Null means live evidence follows the existing rules; replay must establish coverage explicitly.

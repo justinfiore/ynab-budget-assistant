@@ -49,9 +49,10 @@ enrichment journal to force recovery. Fixture tests do not contact Amazon.
 `retailers.amazon.cache.enabled` defaults to true and `retention_days` defaults
 to 10. Retention accepts only positive whole days. The two owner-only, locked,
 atomically replaced files are `<resolved journal_file>.orders-cache.json` and
-`<resolved journal_file>.payments-cache.json`. They start empty: only successful
-qualified retrievals populate them. Order facts, refund notices and payment
-occurrences remain separate from durable enrichment intent and cooldown state.
+`<resolved journal_file>.payments-cache.json`. They start empty. Qualified source
+facts populate their authoritative records; validated partial payment observations
+populate separate non-authoritative groups. Order facts, refund notices, payment
+occurrences and observation groups remain separate from durable enrichment intent and cooldown state.
 No credentials, addresses, raw bridge responses, pages, YNAB snapshots or provider
 decisions belong in these files.
 
@@ -120,12 +121,13 @@ cooldown and live-plus-cache evidence otherwise, without changing cache, cooldow
 journal or YNAB data. Existing dry-run previews themselves contain private
 transaction details and must be reviewed before sharing.
 
-The application explicitly negotiates bridge `--outcomes-v2`: schema version 2
-has independent `orders` and `payments` outcomes (`success`, `failed`, or payments
-`not_requested`) and a cancellation list. Only a validated bounded envelope on
-exit 0 or the named exit 4 can contribute successful parts. Exit 3, other exits,
-timeouts, overflow and malformed output cannot refresh either cache. Legacy
-schema-v1 list callers remain supported without the flag. Nonfatal order failure
+The application and Python bridge use one **schema-v3 contract**, including preflight.
+It separates orders, cancellations, authoritative payment events, `payment_observations`
+and `payment_capture`. Payment outcomes are `success`, `partial`, `failed` or
+`not_requested`; capture health and coverage are independent. There is no v1/v2
+negotiation or legacy decoder. Only a validated bounded envelope on exit 0 or the
+named exit 4 contributes new facts. Exit 3, other exits, hard timeouts, output overflow
+and malformed/truncated output invalidate all new stdout. Nonfatal order failure
 can finish the enabled payment phase in the same session; a recognized load
 failure stops further requests. The one-refresh, request/output bounds and
 no-probe/no-Wallet restrictions remain unchanged. Email parse failures and invalid
@@ -136,6 +138,62 @@ dates keep their established live display behavior but make that email batch
 live-only. CSV retention requires the documented header, original ISO order dates,
 numeric prices and positive explicit quantities; permissive live parsing does not
 certify malformed rows for caching.
+
+## Requests capture and partial observations
+
+`retailers.amazon.transaction_evidence.capture_mode` accepts `history` (the default)
+or `first_page`. Both use the pinned `amazon-orders` requests/JSON fetcher and the
+same session. No alternate payment fetcher is installed or selectable by this change.
+Existing optional manual browser login is not a payment collector or fallback.
+
+`history` preserves form and JSON continuation, inclusive date bounds, the 20-page
+per-history limit and 200-detail budget. `first_page` reads only the global payments
+bootstrap, skipping payment continuation, order-ledger fan-out and payment-driven
+old-order detail backfill. Independent order retrieval still runs. A recognized
+first page reports partial capture even when explicit terminal data proves global
+exhaustion; it never qualifies unrequested order ledgers. Empty-but-continuing data
+does not prove exhaustion. Unknown HTML, missing/repeated cursors, malformed rows,
+page budgets and soft time limits cannot certify complete history. The soft deadline
+reserves up to five seconds for serialization; hard process limits still fail closed.
+
+Observations preserve signed cents, available currency/date/payment identity, status,
+all order references, validated source IDs and bounded provenance. Missing fields stay
+unknown. Equal rows retain maximum observed multiplicity across snapshots; uncertain
+overlap and conflicting card/status facts remain ambiguous after restart. Missing,
+invalid or future dates can appear in a private preview but are not persisted.
+Repeated captures do not renew source-date expiry or delete absent unexpired rows.
+
+Observations cannot create memo associations, clear categories, allocate refunds or
+create splits, including through the order-backed path. They can corroborate an
+independently qualified match or veto conflicting writes and ledger coverage. Existing
+complete-history and guarded order-only matching still require their own evidence.
+Private dry-run previews include observation facts; production diagnostics contain
+only stages, method/status/layout, page and row counts, health, coverage and reason codes.
+No queries, tokens, cursors, identifiers, raw pages or purchase details enter these logs.
+
+**First-page health does not clear expired cooldown in this implementation.** That
+recovery change still requires explicit approval (OpenSpec task 3.5). A later named
+load failure extends backoff despite earlier observations. Active cooldown, manual
+pause and unsafe locks still prevent every Amazon request; selecting `first_page`
+does not bypass those gates. Authentication/schema/transport failures and cache replay
+cannot clear cooldown either.
+
+Deploy the v3 caller and bridge together under the deployment's updater lock, since
+a configured bridge can point directly into the source checkout. Payment caches use
+version 2; order caches remain version 1. Prior/newer payment formats are unavailable
+and are not silently overwritten. If an incompatible disposable payment cache exists,
+obtain operator approval for its removal or migration before expecting persistence.
+Do not change journals, order caches, credentials or cooldown for compatibility.
+Rollback must restore the caller and bridge together; the old reader rejects the v2
+payment cache, which also needs an approved disposable-cache rebuild if replay is wanted.
+
+Live trials require deployment authorization and an expired cooldown. Record protected
+state hashes, space acquisitions at least 30 seconds apart, and stop on authentication,
+challenge or load errors. Report bootstrap quality and terminal stage before expanding
+to continuation or order ledgers. One successful page does not establish reliability;
+no captured production failure sequence currently proves first-page success followed
+by later loss. Keep `replace-amazon-payment-retrieval` deferred unless separate evidence
+and approval activate it.
 
 Amazon defaults to `retailers.amazon.enrichment: memo_only`. This updates summaries and
 links, not categories. The optional `item_categories` mode writes categories or

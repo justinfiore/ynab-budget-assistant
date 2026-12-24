@@ -35,6 +35,28 @@ class AmazonCacheRecords {
         }
     }
 
+    static String observationKey(Map row) {
+        key(['python', 'observation', row.source_id, row.order_ids, row.date, row.signed_cents])
+    }
+
+    static Map<String, Map> observations(List<Map> rows, Instant observed) {
+        rows.collect { AmazonPaymentObservations.validate(it) }.findAll { it.date }.groupBy { observationKey(it) }.collectEntries { id, copies ->
+            [(id):[source_date:copies[0].date, observed_at:observed.toString(),
+                payload:[source:'python', kind:'observation', observations:AmazonPaymentObservations.merge([], copies)]]]
+        }
+    }
+
+    static List<Map> decodeObservations(Map<String, Map> records) {
+        records.collectMany { identity, record ->
+            Map payload = checkedPayload(record, 'python', ['observation'])
+            payload.observations.collect { row ->
+                Map checked = AmazonPaymentObservations.validate(row as Map)
+                if (observationKey(checked) != identity || checked.date != record.source_date) throw new IllegalArgumentException('Invalid observation identity')
+                checked
+            }
+        }
+    }
+
     /** Decode only records belonging to the requested source, preserving occurrence multiplicity. */
     static List<AmazonOrder> decodeOrders(Map<String, Map> records, String source) {
         List<AmazonOrder> result = []
@@ -106,7 +128,8 @@ class AmazonCacheRecords {
                     !(components[2] instanceof String) || !components[2] ||
                     !(fingerprint instanceof String) || !(fingerprint ==~ /[a-f0-9]{64}/)) throw new IllegalArgumentException('Invalid cached coverage member')
             }
-        } else decodePayments([(identity):record], 'python')
+        } else if (payload.kind == 'observation') decodeObservations([(identity):record])
+        else decodePayments([(identity):record], 'python')
     }
 
     static String purchaseKey(String source, String orderId) { key([source, 'purchase', orderId]) }
