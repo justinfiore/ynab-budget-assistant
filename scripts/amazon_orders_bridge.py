@@ -92,14 +92,20 @@ class PaymentCapture:
                          order_ledgers_complete=False)
 
 
-def payment_diagnostic(capture, status=None, layout="unknown", validated=0, rejected=0):
+def payment_diagnostic(capture, status=None, layout="unknown", validated=0, rejected=0, details=None, error=None):
     # Fixed keys and enums only. Never log exceptions, URLs, input state or row facts.
     data = capture.data
+    error_kind = type(error).__name__ if error else "none"
+    if error_kind not in {"none", "KeyError", "TypeError", "ValueError", "AttributeError", "JSONDecodeError",
+                          "AmazonAuthError", "AmazonAuthRedirectError", "LoginRequired", "TransactionLoadFailure",
+                          "CaptureStopped", "ConnectionError", "Timeout", "HTTPError"}:
+        error_kind = "other"
     print(json.dumps(dict(transport="requests", stage=data["terminal_stage"], method="POST",
                           status=status, layout=layout, page_count=data["page_count"],
                           validated_rows=validated, rejected_rows=rejected,
                           observations=sum(o["multiplicity"] for o in capture.observations.values()),
-                          health=data["health"], stop_reason=data["stop_reason"]), separators=(",", ":")), file=sys.stderr)
+                          health=data["health"], stop_reason=data["stop_reason"], error_kind=error_kind,
+                          **(details or {})), separators=(",", ":")), file=sys.stderr)
 
 
 def cents(raw):
@@ -241,12 +247,32 @@ def payment_history(session, days, order_id=None):
 
         def response(self, amazon_session, url, **kwargs):
             capture.check_deadline()
+            self.details["operation"] = "request"
             try:
                 response = amazon_session.post(url, **kwargs)
             except Exception as error:
                 self.status = getattr(getattr(error, 'response', None), 'status_code', None)
                 raise
             self.status = getattr(response.response, 'status_code', None)
+            self.details["operation"] = "response_structure"
+            parsed = getattr(response, "parsed", None)
+            selectors = self.config.selectors
+            if parsed is not None:
+                self.details["structure"] = {name: min(10000, len(parsed.select(selector))) for name, selector in {
+                    "form": selectors.TRANSACTION_HISTORY_FORM_SELECTOR,
+                    "data": selectors.TRANSACTION_HISTORY_DATA_SELECTOR,
+                    "container": selectors.TRANSACTION_HISTORY_CONTAINER_SELECTOR,
+                    "rows": "div.apx-transactions-line-item-component-container",
+                    "signin": "form[name='signIn'], form#signIn",
+                    "password": "input[type='password']",
+                    "captcha": "input#captchacharacters, form[action*='validateCaptcha']",
+                    "alerts": ".a-alert-container",
+                }.items()}
+            path = urlsplit(getattr(response.response, "url", "") or "").path
+            self.details["location"] = ("unknown" if not path else "signin" if path.startswith("/ap/signin") else
+                "challenge" if path.startswith(("/ap/cvf", "/errors/validateCaptcha")) else
+                "payments" if path == urlsplit(self.config.constants.TRANSACTION_HISTORY_URL).path else "other")
+            self.details["operation"] = "check_response"
             amazon_session.check_response(response, meta=None)
             if self.status is not None and self.status != 200:
                 raise CaptureStopped("transport_failure")
@@ -270,6 +296,7 @@ def payment_history(session, days, order_id=None):
 
         def _get_form_page(self, amazon_session, url, next_page_data):
             response = self.response(amazon_session, url, data=next_page_data)
+            self.details["operation"] = "load_check"
             # Amazon sometimes returns HTTP 200 with its refresh-required error
             # page instead of a ledger. Refresh once per history, never certify
             # that response as empty or relax parsing of the replacement page.
@@ -280,13 +307,18 @@ def payment_history(session, days, order_id=None):
                 if self._is_load_failure(response):
                     raise TransactionLoadFailure()
             self.layout = "html"
+            self.details["operation"] = "parse_page"
             return self.parse_page(response.parsed)
 
         def _parse_transaction_data_tag(self, tag):
             self.layout = "json"
-            state = json.loads(tag.string or "")["props"]["pageProps"]["state"]["transactionResponseState"]
+            self.details["operation"] = "embedded_decode"
+            data = json.loads(tag.string or "")
+            self.details["operation"] = "embedded_state"
+            state = data["props"]["pageProps"]["state"]["transactionResponseState"]
             if not isinstance(state.get("hasMore"), bool):
                 raise CaptureStopped("schema_failure")
+            self.details["operation"] = "embedded_fields"
             result = super()._parse_transaction_data_tag(tag)
             if state.get("hasMore") and not state.get("lastEvaluatedPageKey"):
                 self.stop_after = 'missing_cursor'
@@ -298,6 +330,7 @@ def payment_history(session, days, order_id=None):
                 json=dict(type="GetTransactions", **{k: next_page_data[k] for k in ("locale", "exclusiveStartKey", "widgetName")}),
                 headers={"Accept": "application/json", "Referer": self.config.constants.TRANSACTION_HISTORY_URL,
                          "x-amzn-upx-token": next_page_data["token"]})
+            self.details["operation"] = "continuation_decode"
             data = response.response.json()["displayResponse"]
             transactions = self._parse_transaction_list(data["transactionsList"])
             cursor = data.get("lastEvaluatedKey")
@@ -307,6 +340,7 @@ def payment_history(session, days, order_id=None):
             return transactions, dict(next_page_data, exclusiveStartKey=cursor) if cursor else None
 
         def _parse_transaction_list(self, records):
+            self.details["operation"] = "rows"
             if not isinstance(records, list) or len(records) > 1000:
                 raise CaptureStopped("schema_failure")
             result, self.raw_observations = [], []
@@ -360,6 +394,7 @@ def payment_history(session, days, order_id=None):
         def _parse_transaction_form_tag(self, tag):
             from amazonauth.util import select
 
+            self.details["operation"] = "form_fields"
             selectors = self.config.selectors
             rows = tag.select('div.apx-transactions-line-item-component-container')
             if not rows or len(rows) > 1000:
@@ -422,12 +457,14 @@ def payment_history(session, days, order_id=None):
         capture.data["terminal_stage"] = stage
         page.status, page.layout, page.raw_observations, page.rejected, page.validated = None, "unknown", None, 0, 0
         page.stop_after = None
+        page.details = dict(operation="request", location="unknown", structure={
+            key: 0 for key in ("form", "data", "container", "rows", "signin", "password", "captcha", "alerts")})
         try:
             capture.check_deadline()
             loaded, cursor = page.get_page(session, url, cursor)
         except Exception as error:
             capture.failure(error)
-            payment_diagnostic(capture, page.status, page.layout)
+            payment_diagnostic(capture, page.status, page.layout, details=page.details, error=error)
             raise
         page_rows = []
         for transaction in loaded:
@@ -460,7 +497,7 @@ def payment_history(session, days, order_id=None):
             capture.failure(CaptureStopped('schema_failure'))
         elif page.stop_after:
             capture.failure(CaptureStopped(page.stop_after))
-        payment_diagnostic(capture, page.status, page.layout, validated, page.rejected)
+        payment_diagnostic(capture, page.status, page.layout, validated, page.rejected, page.details)
         if not page.qualified:
             raise CaptureStopped("schema_failure")
         if page.stop_after:

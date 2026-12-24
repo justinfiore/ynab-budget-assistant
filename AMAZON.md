@@ -169,7 +169,12 @@ independently qualified match or veto conflicting writes and ledger coverage. Ex
 complete-history and guarded order-only matching still require their own evidence.
 Private dry-run previews include observation facts; production diagnostics contain
 only stages, method/status/layout, page and row counts, health, coverage and reason codes.
-No queries, tokens, cursors, identifiers, raw pages or purchase details enter these logs.
+They also report the failed parser operation, allowlisted exception type, URL location
+class and bounded counts of known payment, sign-in, password, CAPTCHA and alert elements.
+These indicators do not prove authentication or a valid payment layout. The dependency's
+generic `AmazonAuthError` also represents unknown payment layouts, not just auth errors.
+No exception messages, URLs, queries, tokens, cursors, identifiers, raw pages or purchase
+details enter these logs. Diagnostic inspection adds no requests.
 
 **First-page health does not clear expired cooldown in this implementation.** That
 recovery change still requires explicit approval (OpenSpec task 3.5). A later named

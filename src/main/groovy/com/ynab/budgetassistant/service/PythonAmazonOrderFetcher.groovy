@@ -69,14 +69,23 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             if (line.length() > 1024) return
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
-                if (d.keySet() != (['transport','stage','method','status','layout','page_count','validated_rows','rejected_rows','observations','health','stop_reason'] as Set) ||
+                if (d.keySet() != (['transport','stage','method','status','layout','page_count','validated_rows','rejected_rows','observations','health','stop_reason',
+                                   'operation','error_kind','location','structure'] as Set) ||
                     d.transport != 'requests' || d.method != 'POST' || !(d.stage in AmazonPaymentObservations.STAGES) ||
                     !(d.layout in ['unknown','html','json']) || !(d.health in ['loaded','load_failed','auth_required','unavailable']) ||
                     !(d.stop_reason in AmazonPaymentObservations.REASONS + ['continuing']) ||
+                    !(d.operation in ['request','response_structure','check_response','load_check','parse_page','embedded_decode',
+                                      'embedded_state','embedded_fields','continuation_decode','rows','form_fields']) ||
+                    !(d.error_kind in ['none','KeyError','TypeError','ValueError','AttributeError','JSONDecodeError','AmazonAuthError',
+                                       'AmazonAuthRedirectError','LoginRequired','TransactionLoadFailure','CaptureStopped','ConnectionError','Timeout','HTTPError','other']) ||
+                    !(d.location in ['unknown','signin','challenge','payments','other']) ||
+                    !(d.structure instanceof Map) || d.structure.keySet() != (['form','data','container','rows','signin','password','captcha','alerts'] as Set) ||
+                    d.structure.values().any { !(it instanceof Integer) || it < 0 || it > 10000 } ||
                     (d.status != null && (!(d.status instanceof Integer) || d.status < 100 || d.status > 599)) ||
                     ['page_count','validated_rows','rejected_rows','observations'].any { !(d[it] instanceof Integer) || d[it] < 0 || d[it] > 4000000 }) return
-                logger.info('Amazon payment request: transport=requests stage={} method=POST status={} layout={} pages={} validated={} rejected={} observations={} health={} reason={}',
-                    d.stage,d.status,d.layout,d.page_count,d.validated_rows,d.rejected_rows,d.observations,d.health,d.stop_reason)
+                logger.info('Amazon payment request: transport=requests stage={} method=POST status={} layout={} pages={} validated={} rejected={} observations={} health={} reason={} operation={} error={} location={} structure={}',
+                    d.stage,d.status,d.layout,d.page_count,d.validated_rows,d.rejected_rows,d.observations,d.health,d.stop_reason,
+                    d.operation,d.error_kind,d.location,d.structure)
             } catch (Exception ignored) { /* Never forward arbitrary upstream stderr. */ }
         }
     }

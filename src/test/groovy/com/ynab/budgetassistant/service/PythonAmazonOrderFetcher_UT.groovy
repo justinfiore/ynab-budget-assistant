@@ -169,5 +169,34 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         logger.detachAppender(appender)
     }
 
+    def 'payment diagnostics log only bounded structure and recognized error codes'() {
+        given:
+        Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
+        def appender = new ListAppender()
+        appender.start()
+        logger.addAppender(appender)
+        Map diagnostic = [transport:'requests',stage:'global_bootstrap',method:'POST',status:200,layout:'html',
+            page_count:0,validated_rows:0,rejected_rows:0,observations:0,health:'unavailable',stop_reason:'schema_failure',
+            operation:'parse_page',error_kind:'AmazonAuthError',location:'payments',
+            structure:[form:0,data:0,container:1,rows:0,signin:0,password:0,captcha:0,alerts:2]]
+        def candidates = [diagnostic, diagnostic + [error_kind:'private-error'], diagnostic + [operation:'private-operation'],
+            diagnostic + [location:'https://private-url'], diagnostic + [structure:diagnostic.structure + [secret:'private-body']],
+            diagnostic + [structure:diagnostic.structure + [data:'private-body']], diagnostic + [structure:diagnostic.structure + [data:10001]]]
+        String stderr = candidates.collect { new ObjectMapper().writeValueAsString(it) }.join('\n')
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
+
+        when:
+        new PythonAmazonOrderFetcher(config,runner).fetchOutcomes()
+
+        then:
+        def messages = appender.list*.formattedMessage
+        messages.count { it.startsWith('Amazon payment request:') } == 1
+        messages.any { it.contains('operation=parse_page error=AmazonAuthError location=payments') && it.contains('alerts=2') }
+        !messages.join('\n').contains('private-')
+
+        cleanup:
+        logger.detachAppender(appender)
+    }
+
     private static String resource(String name) { PythonAmazonOrderFetcher_UT.getResource('/python/' + name + '.json').text }
 }

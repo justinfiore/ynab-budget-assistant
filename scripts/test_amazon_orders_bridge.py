@@ -1234,6 +1234,31 @@ class BridgeTests(unittest.TestCase):
                     self.assertNotIn(secret, diagnostics)
 
     @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_payment_diagnostics_distinguish_structure_and_parse_failure_without_page_data(self):
+        from bs4 import BeautifulSoup
+        cases = [
+            ('<p>private-body</p>', 'parse_page', 'AmazonAuthError', {}),
+            ('<script id="__NEXT_DATA__">private-body</script>', 'embedded_decode', 'JSONDecodeError', {'data': 1}),
+            ('<script id="__NEXT_DATA__">{"private-body":1}</script>', 'embedded_state', 'KeyError', {'data': 1}),
+            ('<form><input name="ppw-widgetState" value="private-body"></form>', 'form_fields', 'ValueError', {'form': 1}),
+            ('<form name="signIn"><input type="password" value="private-body"></form>'
+             '<input id="captchacharacters">', 'parse_page', 'AmazonAuthError', {'signin': 1, 'password': 1, 'captcha': 1}),
+        ]
+        for html, operation, error, counts in cases:
+            with self.subTest(operation=operation, counts=counts):
+                response = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200,
+                    url='https://www.amazon.com/ap/signin?token=private-url'), parsed=BeautifulSoup(html, 'html.parser'))
+                session, calls = self.payment_session([response])
+                code, output, stderr, _ = self.run_bridge(arguments=['--transaction-evidence', '--capture-mode', 'first_page'], payment_session=session)
+                diagnostic = json.loads(next(line for line in stderr.splitlines() if line.startswith('{')))
+                self.assertEqual((operation, error, 'signin'), (diagnostic['operation'], diagnostic['error_kind'], diagnostic['location']))
+                self.assertEqual(dict({key: 0 for key in ('form','data','container','rows','signin','password','captcha','alerts')}, **counts), diagnostic['structure'])
+                self.assertEqual([], json.loads(output)['payment_observations'])
+                self.assertEqual(1, len(calls))
+                for secret in ('private-body', 'private-url', 'https://', 'Traceback'):
+                    self.assertNotIn(secret, stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
     def test_v3_retains_only_earlier_recognized_rows_and_identifies_failed_stage(self):
         from bs4 import BeautifulSoup
         from requests.exceptions import ConnectionError
