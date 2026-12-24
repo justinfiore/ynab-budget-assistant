@@ -1,6 +1,6 @@
 # Requests-only implementation tasks
 
-Justin authorized implementation on a branch, pushing commits, coordinated Nextcloud deployment and production first-page trials in thread T-01a2a98a-d705-720d-95f6-ca74e4aa8c5e on December 24. That authorization includes enabling `first_page`, but does not approve task 3.5, cooldown bypass/reset, credential refresh or the separate payment-replacement proposal. Live trials must wait for cooldown expiry.
+Justin authorized implementation on a branch, pushing commits, coordinated Nextcloud deployment and production first-page trials in the [implementation thread](https://ampcode.com/threads/T-01a2a98a-d705-720d-95f6-ca74e4aa8c5e) on December 24. He subsequently explicitly authorized one manual production run and resetting the transaction/payment cooldown before that run. This one-time reset does not approve task 3.5, manual credential refresh or the separate payment-replacement proposal.
 
 ## 1. Expose stages and define one result contract
 
@@ -30,11 +30,22 @@ Task 3.5 remains unimplemented pending explicit approval. Its safety controls ar
 
 - [x] 4.1 Run documented build/unit/integration and bridge fixture suites without live credentials. Cover public enrichment outcomes and the order-backed branch, not just parsing. Strictly validate the proposal with dependency order accounted for.
 - [x] 4.2 Document capture scope, partial-data limits, coordinated protocol/cache upgrade, rollback and the pending recovery decision in example configuration and `AMAZON.md`. Make clear that no alternate payment fetcher is installed or selectable.
-- [ ] 4.3 Obtain explicit approval for a bounded instrumented requests trial after cooldown permits it. Hash protected state, space acquisition attempts at least 30 seconds apart and stop on authentication/challenge/load errors. No new request, credential refresh, cooldown reset or updater run is implied by this task list.
-- [ ] 4.4 Record bootstrap rows/quality before attempting continuation/order stages within the approved scope. Report the observed success/failure stages and coverage across the agreed trial scope; distinguish first-page failure, later loss and authentication problems. Do not infer reliability from one successful page or claim the historical cause from synthetic fixtures.
+- [x] 4.3 Obtain explicit approval for a bounded instrumented requests trial after cooldown permits it. Hash protected state, space acquisition attempts at least 30 seconds apart and stop on authentication/challenge/load errors. No new request, credential refresh, cooldown reset or updater run is implied by this task list.
+- [x] 4.4 Record bootstrap rows/quality before attempting continuation/order stages within the approved scope. Report the observed success/failure stages and coverage across the agreed trial scope; distinguish first-page failure, later loss and authentication problems. Do not infer reliability from one successful page or claim the historical cause from synthetic fixtures.
 - [ ] 4.5 Review whether retained recent observations meet Justin's agreed needs. If requests succeeds, leave `replace-amazon-payment-retrieval` deferred. If it fails, present the evidence and obtain separate activation approval for a replacement, not an optional fallback. Deployment/configuration/service actions require their own authorization.
 
-Task 4.3 has user authorization; protected-state comparisons and acquisition spacing await a permitted live trial. The deployment thread reported active cooldown through December 25, 2026 at 05:17:43 UTC. No production request or reliability claim is part of the offline verification below.
+Tasks 4.3 and 4.4 cover the single authorized manual attempt below. First-page retrieval has not succeeded in this trial, and its exact failure cause remains unresolved. No replacement is activated.
+
+## Production trial, December 24, 2026
+
+The [Nextcloud deployment thread](https://ampcode.com/threads/T-01a22784-9aac-77e1-9c1a-0eb47c92f35a) ran deployed commit [29fbdb3](https://github.com/justinfiore/ynab-budget-assistant/commit/29fbdb3357f3910938427f7817455cc9a1b878de) in `first_page` mode. It backed up and reset the single shared transaction/payment cooldown under the existing locks, then ran one manual service invocation from 20:08:24 to 20:09:12 UTC.
+
+- The service exited 0, which does not mean Amazon retrieval succeeded; the numeric bridge exit was not independently captured.
+- Payment bootstrap reported `global_bootstrap`, POST, HTTP 200, `layout=html`, zero accepted pages, zero validated/rejected rows and zero observations. Health was `unavailable`, coverage `unknown`, reason `schema_failure`; both order and payment source outcomes were `failed`. No continuation or order-ledger stage was logged.
+- Cached orders remained unchanged, no payment cache was created and no YNAB mutating requests were attempted. Protected-state changes were limited to the authorized cooldown deletion, ordinary Amazon response-cookie persistence and automatic Sheetz token renewal.
+- The schema failure did not trigger named transaction-load backoff, so the cooldown remained absent at completion. No second manual reset or acquisition was performed. The existing hourly timer remained enabled.
+
+This establishes an initial-bootstrap failure, not first-page success followed by later loss. `layout=html` is assigned before page parsing and does not prove a recognized payment page; HTTP 200 does not prove authentication. The broad `schema_failure` code and lack of retained raw responses or finer structural diagnostics cannot distinguish an unexpected layout, parser error or unrecognized authentication response. The next investigation needs secret-safe structural diagnostics. Detailed evidence remains private on the runner and in the deployment thread.
 
 ## Offline verification
 
