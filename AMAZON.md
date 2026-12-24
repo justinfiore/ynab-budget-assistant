@@ -153,7 +153,7 @@ review logs before sharing them.
 Live runs also emit `Amazon decision` records for unmatched transactions,
 allocation fallbacks, existing completed allocations and ownership/safety skips.
 `matching_reasons` distinguishes exact-amount, mapped-account, currency and
-14-day date-window failures among available order candidates, as well as ties,
+0–5-day order-date-window failures among available order candidates, as well as ties,
 competing transactions, previously claimed orders and unqualified evidence.
 These diagnostics describe the retrieved evidence, not orders outside the scan.
 Unresolved classification logs report numeric probability, confidence and margin
@@ -274,11 +274,17 @@ promise that every real notification contains them.
 
 ## Accounting and fallback
 
-Purchases first match qualified Python order details: an explicit mapped card,
-exact reconciled bank amount after known gift funding, and a uniquely closest
-order date within 14 days. The order must come from purchase history within the
-lookback, not an older original fetched for a refund. One category or item splits
-can be assigned without payment history or a complete order-specific ledger.
+Purchases first match qualified Python order details: the exact reconciled full
+order total and a bank date **0–5 days after the order date**, inclusive. Both the
+order and bank transaction must be unique across all candidates in that window;
+the closest date does not break a tie. The bank payee must be Amazon and its
+account must appear in the configured payment-account mapping. A missing order
+card identity is allowed, but a known identity must map to that same account.
+Gift/reward funding, incomplete item costs and contradictory payment evidence
+block order-only allocation. The order must come from purchase history within
+the lookback, not an older original fetched for a refund. One category or item
+splits can be assigned from order items without payment history or a complete
+order-specific ledger, including retained order data without payment-cache coverage.
 The parent memo starts with `🤖❓` when the match lacks a completed, unambiguous
 payment-history event; `🤖` indicates payment corroboration. Split item memos keep
 their ordinary robot prefix. Missing-item summaries start with `❌`.
@@ -293,6 +299,8 @@ blocked; excluded and human-edited parents continue to compete. Known multiple
 charges or conflicting payment amounts, cards or currencies cannot be bypassed
 by the order-only path. Refunds still require completed payment evidence.
 Unavailable optional payment history alone does not block qualified order matches.
+Retries of order-only fallbacks must requalify against current order candidates;
+an old journal association cannot bypass a new ambiguity or missing source.
 An order-only purchase association continues to reserve that order when its bank
 parent leaves the lookback window; a later payment event cannot allocate it again.
 Existing trusted payment associations are retained when order details become

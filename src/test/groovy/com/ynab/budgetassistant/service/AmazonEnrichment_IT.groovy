@@ -274,7 +274,7 @@ class AmazonEnrichment_IT extends Specification {
         days << [1, 2]
     }
 
-    def 'cached evidence cannot bypass #control safeguards'() {
+    def 'cached orders can allocate across mixed-age payments but preserve #control safeguards'() {
         given:
         def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
         def at = { long days -> java.time.Clock.fixed(start.plusSeconds(days * 86400), java.time.ZoneOffset.UTC) }
@@ -299,7 +299,10 @@ class AmazonEnrichment_IT extends Specification {
 
         then:
         writes.size() == (control == 'mixed_age' ? 1 : 0)
-        writes.every { !it.subtransactions && it.category_id == null }
+        if (control == 'mixed_age') {
+            assert writes[0].subtransactions*.amount == [-21670L,-43330L]
+            assert writes[0].subtransactions*.category_id == ['e','pets']
+        }
         if (control == 'human_edit') assert remote.tx.memo == 'Human changed this'
 
         where:
@@ -505,9 +508,9 @@ class AmazonEnrichment_IT extends Specification {
         change                 | evidenceChange           | outsideWindow | reason
         [amount:-64000L]        | [:]                      | false         | 'no_exact_order_amount'
         [account_id:'other']    | [:]                      | false         | 'no_mapped_order_account'
-        [:]                    | [:]                      | true          | 'no_valid_order_date_within_14_days'
+        [:]                    | [:]                      | true          | 'no_valid_order_date_0_to_5_days_after_order'
         [:]                    | [currency:'EUR']         | false         | 'unsupported_order_currency'
-        [:]                    | [payment_identity:null]  | false         | 'no_usable_order_identity'
+        [:]                    | [purchase_eligible:false]| false         | 'no_usable_order_identity'
     }
 
     def 'approved uncategorized purchase is classified without changing its approval'() {
@@ -620,9 +623,13 @@ class AmazonEnrichment_IT extends Specification {
         new ProtectedJournal(config.amazonJournalFile).locked(true) { state,save -> !state.plans['plan/tx'].pending }
     }
 
-    def 'order-first #shape allocation works without a ledger and marks only uncorroborated matches'() {
+    def 'order-first #shape allocation works without a ledger with missing identity #missingIdentity'() {
         given:
         def order = orderBased()
+        if (missingIdentity) {
+            order.financialEvidence.payment_identity = null
+            order.cachePaymentCoverage = false
+        }
         if (shape == 'category') order.financialEvidence.items = [[itemId:'a',productId:'cable',title:'Cable',cents:6000L,quantity:1]]
         order.paymentEvents = corroborated ? [AmazonFixture.event()] : []
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [approved:true]
@@ -658,17 +665,94 @@ class AmazonEnrichment_IT extends Specification {
         writes.size() == 1
 
         where:
-        shape      | corroborated
-        'category' | false
-        'split'    | false
-        'category' | true
-        'split'    | true
+        shape      | corroborated | missingIdentity
+        'category' | false        | false
+        'split'    | false        | false
+        'category' | true         | false
+        'split'    | true         | false
+        'category' | false        | true
+        'split'    | false        | true
+    }
+
+    def 'cached orders without payment coverage match only zero through five days after purchase: #delay'() {
+        given:
+        config.amazonOrderFetcher = 'python'
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-25T12:00:00Z'), java.time.ZoneOffset.UTC)
+        def order = orderBased()
+        order.financialEvidence.payment_identity = null
+        def cache = new AmazonRetrievalCache(config, clock)
+        cache.assemble([python:[order]], [], false, [:], ['python'] as Set, false)
+        def replay = cache.assemble([:], [], false, [:], ['python'] as Set, false)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) +
+            [date:java.time.LocalDate.parse(order.orderDate).plusDays(delay).toString()]
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],replay,ynab,false)
+
+        then:
+        replay.size() == 1
+        replay[0].cachePaymentCoverage == false
+        result.updated == (accepted ? 1 : 0)
+        writes.size() == (accepted ? 1 : 0)
+        if (accepted) {
+            assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+            assert remote.tx.subtransactions*.category_id == ['e','pets']
+            assert remote.tx.memo.startsWith('🤖❓')
+        }
+
+        where:
+        delay | accepted
+        -1    | false
+        0     | true
+        5     | true
+        6     | false
+    }
+
+    def 'order-only matches never choose a closer competitor or recover past new ambiguity: #competition'() {
+        given:
+        def order = orderBased()
+        order.financialEvidence.payment_identity = null
+        order.cachePaymentCoverage = false
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:'2026-11-22']
+        List orders = [order]
+        List parents = [transaction('tx')]
+        if (competition == 'retry') {
+            new ProtectedJournal(config.amazonJournalFile).locked(false) { state,save -> state.mappings = [:]; save(state) }
+            assert new AmazonEnrichment(config).process(parents,orders,ynab,false).updated == 1
+            assert remote.tx.memo.startsWith('🤖❓')
+            assert remote.tx.subtransactions.empty
+            new ProtectedJournal(config.amazonJournalFile).locked(false) { state,save ->
+                state.mappings = ['amazon/plan/cable':['e'],'amazon/plan/pet':['pets']]; save(state)
+            }
+            parents = [transaction('tx')]
+        }
+        if (competition in ['order','retry']) {
+            def other = orderBased()
+            other.orderId = '114-0000000-1111111'
+            other.orderDate = '2026-11-21'
+            other.financialEvidence.payment_identity = null
+            orders << other
+        } else {
+            remote.other = AmazonEnrichment.snapshot(AmazonFixture.transaction('other')) + [date:'2026-11-25',category_id:'human']
+            parents << transaction('other')
+        }
+        int before = writes.size()
+
+        when:
+        new AmazonEnrichment(config).process(parents,orders,ynab,false,
+            competition == 'parent' ? ['other'] as Set : [] as Set)
+
+        then:
+        writes.size() == before
+
+        where:
+        competition << ['order','parent','retry']
     }
 
     def 'an order-only allocation still owns its purchase after its bank parent leaves the window with cached fallback #cachedFallback'() {
         given:
         def order = orderBased()
-        remote.original = AmazonEnrichment.snapshot(AmazonFixture.transaction('original')) + [date:'2026-11-06']
+        remote.original = AmazonEnrichment.snapshot(AmazonFixture.transaction('original')) + [date:'2026-11-21']
         assert new AmazonEnrichment(config).process([transaction('original')],[order],ynab,false).updated == 1
         order.paymentEvents = [AmazonFixture.event()]
         remote.other = AmazonEnrichment.snapshot(AmazonFixture.transaction('other'))
@@ -803,9 +887,11 @@ class AmazonEnrichment_IT extends Specification {
         shape << ['category','split']
     }
 
-    def 'a valid provider answer rejected for #rejection remains a retryable memo fallback'() {
+    def 'order-only provider classification preserves acceptance gates: #rejection'() {
         given:
         def order = orderBased()
+        order.financialEvidence.payment_identity = null
+        order.cachePaymentCoverage = false
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
         new ProtectedJournal(config.amazonJournalFile).locked(false) { state,save ->
             state.mappings.remove('amazon/plan/cable'); save(state)
@@ -817,6 +903,7 @@ class AmazonEnrichment_IT extends Specification {
         int calls = 0
         def classifier = new RemoteItemClassifier(config.amazonCategorization,{ endpoint,secret,body,limits ->
             calls++
+            assert json.readValue(body,Map).state.item_0.product.title == 'USB-C cable'
             [status:200,body:json.writeValueAsString([model:'jev-1.14.0',usage:[input_tokens:100,output_tokens:0],
                 answers:[item_0:[type:'choice',choice:'Electronics',confidence:confidence,
                     probabilities:['Electronics':probability,'Pets':second,'Insufficient or ambiguous evidence':abstain]]]])]
@@ -827,14 +914,20 @@ class AmazonEnrichment_IT extends Specification {
 
         then:
         calls == 1
-        result.preview[0].reason == 'unresolved_categories'
-        result.preview[0].status == 'fallback'
-        remote.tx.category_id == null
-        !remote.tx.subtransactions
-        diagnostics.list*.formattedMessage.any { it.contains("reasons=[${rejection}]") && it.contains("probability=${probability}") }
+        result.updated == 1
+        if (rejection) {
+            assert result.preview[0].reason == 'unresolved_categories'
+            assert result.preview[0].status == 'fallback'
+            assert remote.tx.category_id == null
+            assert !remote.tx.subtransactions
+            assert diagnostics.list*.formattedMessage.any { it.contains("reasons=[${rejection}]") && it.contains("probability=${probability}") }
+        } else {
+            assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+            assert remote.tx.subtransactions*.category_id == ['e','pets']
+        }
         !diagnostics.list*.formattedMessage.join('\n').contains('Electronics')
         !diagnostics.list*.formattedMessage.join('\n').contains(order.orderId)
-        diagnostics.list*.formattedMessage.any { it.contains('Amazon write verified:') && it.contains('status=fallback') }
+        diagnostics.list*.formattedMessage.any { it.contains('Amazon write verified:') && it.contains(rejection ? 'status=fallback' : 'status=split') }
 
         when: 'an unchanged retry reuses the rejected classification without billing or rewriting'
         def retry = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false,[] as Set,classifier)
@@ -842,11 +935,12 @@ class AmazonEnrichment_IT extends Specification {
         then:
         calls == 1
         writes.size() == 1
-        retry.preview[0].reason == 'unchanged'
-        retry.preview[0].allocation_reason == 'unresolved_categories'
+        retry.preview[0].reason == (rejection ? 'unchanged' : 'allocation_complete')
+        if (rejection) assert retry.preview[0].allocation_reason == 'unresolved_categories'
 
         where:
         probability | second | abstain | confidence | marginGate | rejection
+        0.95        | 0.03   | 0.02    | 0.95       | 0.2        | null
         0.7         | 0.2    | 0.1     | 0.95       | 0.2        | 'probability_below_threshold'
         0.9         | 0.05   | 0.05    | 0.7        | 0.2        | 'confidence_below_threshold'
         0.85        | 0.1    | 0.05    | 0.95       | 0.8        | 'margin_below_threshold'
@@ -997,6 +1091,9 @@ class AmazonEnrichment_IT extends Specification {
         condition             | evidenceChange                           | parentChange              | payments
         'unknown items'       | [complete:false]                         | [:]                       | []
         'unmapped card'       | [payment_identity:'python:visa:4321']     | [:]                       | []
+        'unallowed account'   | [payment_identity:null]                   | [account_id:'other']       | []
+        'not Amazon'          | [payment_identity:null]                   | [payee_name:'OTHER SHOP']  | []
+        'gift funding'        | [gift_cents:500L]                         | [amount:-60000L]          | []
         'unknown funding'     | [gift_cents:null]                        | [:]                       | []
         'reward funding'      | [reward_cents:100L]                      | [:]                       | []
         'old backfilled order'| [purchase_eligible:false]                | [:]                       | []

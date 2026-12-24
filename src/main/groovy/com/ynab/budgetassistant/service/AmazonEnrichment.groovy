@@ -80,8 +80,8 @@ class AmazonEnrichment {
                 orderEvents = byOrder.values().collect { orderEvent(it) }.findAll { it }
                 orderCandidates = transactions.collectEntries { tx ->
                     def options = orderEvents.findAll { matches(tx,it,accounts,config.amazonPaymentAccounts) }
-                    def closest = options.collect { dateDistance(tx,it) }.min()
-                    [(tx.id):options.findAll { dateDistance(tx,it) == closest }]
+                    // Without a payment occurrence, every order in the window competes.
+                    [(tx.id):options]
                 }
                 transactions.each { tx ->
                     def options = orderCandidates[tx.id]
@@ -124,6 +124,8 @@ class AmazonEnrichment {
             state.plans.findAll { k,v -> k.startsWith(config.ynabBudgetId + '/') && v.trusted && (v.pending || v.status in ['fallback','memo_only']) }.each { key,entry ->
                 def tx = transactions.find { config.ynabBudgetId + '/' + it.id == key && !legacyIds.contains(it.id) }
                 if (!tx || pairs.any { it.tx.id == tx.id }) return
+                // Order-only recovery must requalify against current orders and all competitors above.
+                if (entry.event?.source == 'order') return
                 if (!matches(tx,entry.event,accounts,config.amazonPaymentAccounts) || claimed(state,tx.id,entry.event)) return
                 boolean contradicts = events.any { it.key == entry.event.key &&
                     (association(it) != association(entry.event) || it.complete != true || it.competition_only == true || duplicated.contains(it.key) ||
@@ -148,10 +150,11 @@ class AmazonEnrichment {
                 List options = orderCandidates[tx.id] ?: []
                 if (!options) {
                     List amountOptions = orderEvents.findAll { tx.amount != null && tx.amount == it.signed_cents * 10L }
-                    List accountOptions = amountOptions.findAll { accounts.contains(tx.account_id) && config.amazonPaymentAccounts[it.payment_identity] == tx.account_id }
+                    List accountOptions = amountOptions.findAll { accounts.contains(tx.account_id) &&
+                        (it.payment_identity ? config.amazonPaymentAccounts[it.payment_identity] == tx.account_id : config.amazonPaymentAccounts.containsValue(tx.account_id)) }
                     List currencyOptions = accountOptions.findAll { it.currency == 'USD' }
                     reasons << (!orderEvents ? 'no_usable_order_identity' : !amountOptions ? 'no_exact_order_amount' : !accountOptions ? 'no_mapped_order_account' :
-                        !currencyOptions ? 'unsupported_order_currency' : 'no_valid_order_date_within_14_days')
+                        !currencyOptions ? 'unsupported_order_currency' : 'no_valid_order_date_0_to_5_days_after_order')
                 }
                 else if (options.size() > 1) reasons << 'ambiguous_order_match'
                 else {
@@ -411,12 +414,12 @@ class AmazonEnrichment {
     private static Map orderEvent(AmazonOrder order) {
         Map evidence = order.financialEvidence
         if (evidence.source != 'python' || evidence.purchase_eligible != true ||
-            !evidence.payment_identity || !AmazonMemos.realId(order.orderId)) return null
+            !AmazonMemos.realId(order.orderId)) return null
         try {
             Long total = AmazonAllocation.integer(evidence.full_total_cents) ? evidence.full_total_cents as Long :
                 order.@totalAmount?.abs()?.movePointRight(2)?.longValueExact()
             if (total == null) return null
-            boolean qualified = evidence.complete == true && AmazonAllocation.integer(evidence.gift_cents) && evidence.reward_cents == 0
+            boolean qualified = evidence.complete == true && evidence.gift_cents == 0 && evidence.reward_cents == 0
             long bank = total - (AmazonAllocation.integer(evidence.gift_cents) ? evidence.gift_cents as long : 0L)
             if (bank <= 0) return null
             [key:'order/' + order.orderId,order_id:order.orderId,date:order.orderDate,signed_cents:-bank,
@@ -427,11 +430,15 @@ class AmazonEnrichment {
 
     static boolean matches(YNABTransaction tx, Map event, Set accounts, Map paymentAccounts) {
         try {
-            AmazonMemos.realId(event.order_id as String) && event.currency == 'USD' && event.payment_identity &&
+            boolean orderOnly = event.source == 'order'
+            long orderDelay = orderOnly ? ChronoUnit.DAYS.between(LocalDate.parse(event.date as String),LocalDate.parse(tx.date)) : 0
+            AmazonMemos.realId(event.order_id as String) && event.currency == 'USD' &&
                 tx.amount != null && tx.amount % 10 == 0 && event.signed_cents instanceof Number &&
                 event.signed_cents == (event.signed_cents as long) && tx.amount == (event.signed_cents as long) * 10L &&
-                accounts.contains(tx.account_id) && paymentAccounts[event.payment_identity] == tx.account_id &&
-                dateDistance(tx,event) <= 14
+                accounts.contains(tx.account_id) &&
+                (event.payment_identity ? paymentAccounts[event.payment_identity] == tx.account_id :
+                    orderOnly && paymentAccounts.containsValue(tx.account_id)) &&
+                (orderOnly ? event.signed_cents < 0 && orderDelay >= 0 && orderDelay <= 5 : dateDistance(tx,event) <= 14)
         } catch (Exception ignored) { false }
     }
 
