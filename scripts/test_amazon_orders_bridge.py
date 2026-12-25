@@ -407,6 +407,115 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual('failed', json.loads(output)['outcomes']['orders'])
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
+    def test_manual_login_verifies_reuses_and_recovers_without_losing_saved_cookies(self):
+        from requests import Response
+
+        greeting = '<span id="nav-link-accountList-nav-line-1">Hello, Fixture</span>'
+        orders = '<div class="js-yo-container"><span class="num-orders">0 orders</span></div>'
+        sign_in = '<form name="signIn" method="post" action="/ap/signin"><input name="email" value=""><input name="password" value=""></form>'
+        cases = [
+            ('reuse', 200, orders, None, 0, 0),
+            ('fresh', 200, orders, None, 0, 1),
+            ('recover', 200, orders, None, 0, 1),
+            ('false_success', 200, sign_in, None, 3, 0),
+            ('rejected', 200, sign_in, None, 3, 1),
+            ('redirect', 302, '', '/ap/signin?private-token', 3, 1),
+            ('unrelated_redirect', 302, orders, '/other', 1, 1),
+            ('unknown', 200, greeting, None, 1, 1),
+            ('503', 503, orders, None, 1, 1),
+            ('challenge', 200, orders + '<div id="aa-challenge-page-captcha-container"></div>', None, 3, 1),
+            ('signed_out', 200, orders + '<span id="nav-link-accountList-nav-line-1">Hello, sign in</span>', None, 3, 1),
+            ('concurrent_save', 200, orders, None, 1, 1),
+            ('existing_unavailable', 503, orders, None, 1, 0),
+        ]
+        for mode in ('--login', '--browser-login'):
+            for name, status, html, location, expected, posts in cases:
+                with self.subTest(mode=mode, case=name), tempfile.TemporaryDirectory() as directory:
+                    cookie_path = os.path.join(directory, 'cookies.json')
+                    config_path = os.path.join(directory, 'config.yml')
+                    original = json.dumps({'x-main': 'stale-private-cookie'})
+                    with open(cookie_path, 'w') as cookies:
+                        cookies.write(original)
+                    with open(config_path, 'w') as config:
+                        json.dump({'cookie_jar_path': cookie_path,
+                                   'username': None if name == 'reuse' else 'fixture@example.invalid',
+                                   'password': None if name == 'reuse' else 'fixture-password', 'max_auth_attempts': 3,
+                                   'auth_reattempt_wait': 0}, config)
+                    requests = []
+                    checks = []
+
+                    def network(adapter, request, **kwargs):
+                        requests.append(request)
+                        result = Response()
+                        result.status_code, result.url, result.request = 200, request.url, request
+                        if '/your-orders/orders' in request.url:
+                            checks.append(request)
+                            if len(checks) == 1 and name not in ('reuse', 'fresh', 'existing_unavailable'):
+                                result.status_code = 302
+                                result.headers['Location'] = '/ap/signin?private-token'
+                                body = ''
+                            else:
+                                result.status_code = status
+                                body = html
+                                if location:
+                                    result.headers['Location'] = location
+                                if name == 'concurrent_save':
+                                    with open(cookie_path, 'w') as cookies:
+                                        cookies.write('newer-private-cookie')
+                                    os.utime(cookie_path, (2000000000, 2000000000))
+                        elif request.method == 'POST':
+                            self.assertNotIn('stale-private-cookie', request.headers.get('Cookie', ''))
+                            body = greeting
+                        elif '/ap/signin' in request.url:
+                            if name != 'false_success':
+                                self.assertNotIn('stale-private-cookie', request.headers.get('Cookie', ''))
+                            body = greeting if name == 'false_success' else sign_in
+                        else:
+                            if name != 'false_success':
+                                self.assertNotIn('stale-private-cookie', request.headers.get('Cookie', ''))
+                            body = 'Fixture home'
+                        result._content = body.encode()
+                        return result
+
+                    output, errors = io.StringIO(), io.StringIO()
+                    versions = {'amazon-orders': '6.0.0', 'amazon-auth': '1.1.0',
+                                'playwright': '1.65.2', 'greenlet': '3.5.6'}
+                    # No challenge is executed here. The separate browser contract
+                    # test covers actual handlers with a simulated browser engine.
+                    with patch.dict(os.environ, {}, clear=True), \
+                            patch.object(bridge.importlib.metadata, 'version', side_effect=versions.__getitem__), \
+                            patch.object(bridge, 'browser_auth_forms', side_effect=lambda config, cls, origin: cls.default_auth_forms(config)), \
+                            patch.object(sys.stdin, 'isatty', return_value=True), \
+                            patch('requests.adapters.HTTPAdapter.send', autospec=True, side_effect=network), \
+                            patch('builtins.input', side_effect=AssertionError('unexpected prompt')), \
+                            patch.object(bridge.getpass, 'getpass', side_effect=AssertionError('unexpected password prompt')), \
+                            redirect_stdout(output), redirect_stderr(errors):
+                        code = bridge.main(['--config-path', config_path, mode,
+                                            *(['--fresh-login'] if name == 'fresh' else [])])
+                    self.assertEqual(expected, code, errors.getvalue())
+                    self.assertEqual(posts, sum(request.method == 'POST' for request in requests))
+                    self.assertFalse(any('/yourpayments/' in request.url for request in requests))
+                    with open(cookie_path) as cookies:
+                        saved = cookies.read()
+                    if expected:
+                        self.assertEqual('', output.getvalue())
+                        self.assertEqual('newer-private-cookie' if name == 'concurrent_save' else original, saved)
+                        self.assertIn('saved cookies were not replaced', errors.getvalue())
+                    else:
+                        self.assertIn('order-history session verified and saved', output.getvalue())
+                        self.assertIn('payment access was not checked', output.getvalue())
+                        self.assertEqual(0o600, os.stat(cookie_path).st_mode & 0o777)
+                        self.assertEqual(name == 'reuse', 'stale-private-cookie' in saved)
+                    for secret in ('stale-private-cookie', 'newer-private-cookie', 'fixture-password', 'private-token'):
+                        self.assertNotIn(secret, output.getvalue() + errors.getvalue())
+
+    def test_fresh_login_cannot_enable_authentication_in_scheduled_mode(self):
+        with patch.object(bridge, 'create_session', side_effect=AssertionError('session accessed')), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            bridge.main(['--config-path', 'unused.yml', '--fresh-login'])
+        self.assertEqual(2, error.exception.code)
+
+    @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
     def test_credentials_and_otp_never_reach_unsafe_form_destinations(self):
         from amazonorders.orders import AmazonOrders
         from requests import Response
@@ -437,7 +546,9 @@ class BridgeTests(unittest.TestCase):
                         self.assertEqual({}, kwargs["proxies"])
                         result = Response()
                         result.status_code, result.url, result.request = 200, request.url, request
-                        if request.method == "POST":
+                        if "/your-orders/orders" in request.url:
+                            html = '<div class="js-yo-container"><span class="num-orders">0 orders</span></div>'
+                        elif request.method == "POST":
                             html = '<span id="nav-link-accountList-nav-line-1">Hello, Fixture</span>'
                         elif "/ap/signin" in request.url:
                             attrs = 'id="auth-mfa-form"' if kind == "otp" else 'name="signIn"'
@@ -466,7 +577,7 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(1 if allowed else 0, sum(r.method == "POST" for r in sent))
                     if allowed:
                         if kind == "interactive":
-                            self.assertIn("Amazon session saved", output.getvalue())
+                            self.assertIn("Amazon order-history session verified and saved", output.getvalue())
                             cookies = os.path.join(directory, "cookies.json")
                             self.assertTrue(os.path.exists(cookies))
                             if os.name == "posix":
@@ -475,7 +586,8 @@ class BridgeTests(unittest.TestCase):
                                 self.assertNotIn("fixture-password", saved.read())
                         else:
                             self.assertEqual([], json.loads(output.getvalue())["orders"])
-                        self.assertIn("otpCode=" if kind == "otp" else "password=fixture-password", sent[-1].body)
+                        submitted = next(request for request in sent if request.method == 'POST')
+                        self.assertIn("otpCode=" if kind == "otp" else "password=fixture-password", submitted.body)
                     else:
                         self.assertEqual("", output.getvalue())
                     self.assertNotIn("fixture-password", errors.getvalue())
@@ -549,6 +661,7 @@ class BridgeTests(unittest.TestCase):
         greeting = '<span id="nav-link-accountList-nav-line-1">Hello, Fixture</span>'
         cases = [("ACIC", [], None, 3), ("JS", ["--login"], None, 3),
                  ("ACIC", ["--browser-login"], None, 0), ("JS", ["--browser-login"], None, 0),
+                 ("JS", ["--browser-login"], "sandbox", 1),
                  ("ACIC", ["--browser-login"], "https://collector.invalid/steal", 1),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 1),
                  ("ACIC", ["--browser-login"], "http://www.amazon.com/steal", 1),
@@ -567,7 +680,8 @@ class BridgeTests(unittest.TestCase):
                     result = Response()
                     result.status_code, result.url, result.request = 200, request.url, request
                     if "fixture-session=refreshed" in request.headers.get("Cookie", ""):
-                        html = greeting
+                        html = (greeting + '<div class="js-yo-container"><span class="num-orders">0 orders</span></div>'
+                                if '/your-orders/orders' in request.url else greeting)
                     elif "/ap/signin" in request.url:
                         result.url = "https://www.amazon.com/ax/aaut/verify/ap/challenge"
                         html = ('<div id="aa-challenge-page-captcha-container"></div>' if challenge == "ACIC"
@@ -605,6 +719,8 @@ class BridgeTests(unittest.TestCase):
                 page.wait_for_url.side_effect = lambda predicate: self.assertTrue(predicate(page.url))
                 engine = MagicMock()
                 engine.__enter__.return_value.chromium.launch.return_value = browser
+                if blocked == 'sandbox':
+                    engine.__enter__.return_value.chromium.launch.side_effect = RuntimeError('No usable sandbox! private-browser-details')
                 api = types.ModuleType("playwright.sync_api")
                 def start_driver():
                     self.assertFalse(set(env) & set(os.environ))
@@ -632,7 +748,7 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(expected, code, errors.getvalue())
                     self.assertEqual(env, dict(os.environ))
                     if code == 0:
-                        self.assertIn("Amazon session saved", output.getvalue())
+                        self.assertIn("Amazon order-history session verified and saved", output.getvalue())
                         self.assertTrue(os.path.exists(cookie_path))
                         if os.name == "posix":
                             self.assertEqual(0o600, os.stat(cookie_path).st_mode & 0o777)
@@ -651,22 +767,33 @@ class BridgeTests(unittest.TestCase):
                         self.assertIn("fixture-session=refreshed", sent[-1].headers.get("Cookie", ""))
                     else:
                         self.assertEqual("", output.getvalue())
+                        if arguments:
+                            self.assertFalse(os.path.exists(cookie_path))
+                        if blocked == 'sandbox':
+                            self.assertIn('browser_sandbox_unavailable', errors.getvalue())
+                            self.assertIn('browser_start', errors.getvalue())
+                            self.assertNotIn('private-browser-details', errors.getvalue())
                     if "--browser-login" not in arguments:
                         api.sync_playwright.assert_not_called()
                 self.assertNotIn("fixture-password", output.getvalue() + errors.getvalue())
                 self.assertNotIn("fixture-ynab", output.getvalue() + errors.getvalue())
 
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
-        for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0")]:
+        for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:
             output, errors = io.StringIO(), io.StringIO()
             versions = {"amazon-orders": "6.0.0", "amazon-auth": "1.1.0", "playwright": browser_version}
+            def version(package):
+                if versions[package] is None:
+                    raise importlib.metadata.PackageNotFoundError(package)
+                return versions[package]
             with self.subTest(terminal=terminal, version=browser_version), \
                     patch.object(sys.stdin, "isatty", return_value=terminal), \
-                    patch.object(bridge.importlib.metadata, "version", side_effect=versions.__getitem__), \
+                    patch.object(bridge.importlib.metadata, "version", side_effect=version), \
                     patch.object(bridge, "create_session", side_effect=AssertionError("session accessed")), \
                     redirect_stdout(output), redirect_stderr(errors):
                 self.assertEqual(1, bridge.main(["--config-path", "unused.yml", "--browser-login"]))
                 self.assertEqual("", output.getvalue())
+                self.assertIn('playwright==1.65.2' if terminal else 'interactive terminal', errors.getvalue())
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
     def test_real_detail_layout_reconciles_adjustments_and_funding_but_rejects_unknowns(self):

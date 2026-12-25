@@ -232,9 +232,32 @@ configuration, Amazon site, account, and cookie location as the bridge**:
 ```
 
 If using a named account, select that same account in the upstream configuration
-or its supported environment settings for both commands. Complete any requested
-password/OTP prompts, then run the updater again (optionally dry-run first). If the session
-cannot be restored, choose email/CSV mode rather than repeatedly raising timeouts.
+or its supported environment settings for both commands. The command prints the
+effective cookie file path without its contents. It first checks existing cookies
+against order history, without following redirects. A recognized sign-in requirement
+starts a fresh sign-in in memory; an unavailable or unrecognized verification page
+stops without guessing that the cookies are expired.
+
+Success means **order-history access was verified**, not that payment access works.
+The message explicitly says payment access was not checked. Cookie presence, a greeting,
+and HTTP 200 alone do not qualify. Failed attempts leave the saved cookie file unchanged;
+successful attempts atomically save it with owner-only permissions. A detected concurrent
+cookie-file change stops the save. Continue using the deployment's shared updater locks
+around manual login; this file-change check is not a replacement for those locks.
+
+Add `--fresh-login` to either login command to bypass session reuse and submit a new
+sign-in flow, for example when order history works but another page requests a recent
+sign-in. This clears only in-memory cookies, does not delete the saved file or call
+Amazon logout, and is rejected without a login mode. It does not guarantee that
+Amazon will grant payment access. Complete any requested password/OTP prompts before
+retrying retrieval. If the session cannot be restored, choose email/CSV mode rather
+than repeatedly raising timeouts or resetting cooldowns.
+
+Failures report a safe stage and reason on stderr: configuration, existing-session
+verification, sign-in, browser startup/challenge, final verification, or saving.
+Exit 3 means recognized authentication/challenge requirements remain; exit 1 means
+the operation failed or verification was inconclusive. No exception text, response
+HTML, credentials, cookie values, or token-bearing URLs are included in these diagnostics.
 
 For ACIC or JavaScript challenges that need browser execution, use a separate
 clean environment and the explicitly invoked `--browser-login` mode:
@@ -247,7 +270,7 @@ python3 -m venv .venv-amazon-browser
 ```
 
 Run this from an interactive terminal in a clean environment without unrelated
-secrets. It prompts for password/OTP just as `--login` does, then uses only the
+secrets. When fresh sign-in is needed, it prompts for password/OTP just as `--login` does, then uses only the
 fixed Playwright ACIC and JS handlers when needed. Do **not** restore
 `auth_forms_classes` in the config; arbitrary configured classes are rejected
 in every mode. It writes cookies to the same protected location for the regular

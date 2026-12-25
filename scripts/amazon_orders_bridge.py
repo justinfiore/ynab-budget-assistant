@@ -561,6 +561,109 @@ class LoginRequired(Exception):
     pass
 
 
+class LoginUnverified(Exception):
+    """A fixed, non-sensitive reason that login could not be verified."""
+
+
+def verify_order_session(session):
+    """Require positive order-history evidence; cookies and greetings are insufficient."""
+    from amazonauth.util import select_one
+
+    response = session.get(session.config.constants.SESSION_CHECK_URL, allow_redirects=False)
+    http, parsed = response.response, response.parsed
+    target = urlsplit(urljoin(http.url, http.headers.get('Location', http.url)))
+    if target.path.startswith('/ap/signin'):
+        return False
+    if http.status_code != 200:
+        raise LoginUnverified('verification_http_status')
+    selectors = session.config.selectors
+    if any(select_one(parsed, selector) is not None for selector in
+           (selectors.SIGN_IN_FORM_SELECTOR, selectors.CLAIM_FORM_SELECTOR,
+            selectors.MFA_FORM_SELECTOR)):
+        return False
+    greeting = select_one(parsed, selectors.NAV_GREETING_SELECTOR)
+    if greeting is not None and session.config.constants.SIGNED_OUT_TEXT in greeting.get_text():
+        return False
+    # Challenge detection must precede positive markup; never execute a form here.
+    from amazonauth.forms import CaptchaForm, AcicAuthBlocker, JSAuthBlocker
+    from amazonauth.exception import AmazonAuthSignInError
+    for form in session.default_auth_forms(session.config):
+        if isinstance(form, (CaptchaForm, AcicAuthBlocker, JSAuthBlocker)):
+            try:
+                challenge = form.select_form(session, parsed)
+            except AmazonAuthSignInError:
+                challenge = True
+            if challenge:
+                raise LoginRequired('challenge_required')
+    expected = urlsplit(session.config.constants.SESSION_CHECK_URL)
+    if ((target.scheme, target.netloc, target.path.rstrip('/')) !=
+            (expected.scheme, expected.netloc, expected.path.rstrip('/')) or
+            not any(select_one(parsed, selector) is not None for selector in
+                    (selectors.ORDER_HISTORY_ENTITY_SELECTOR, selectors.ORDER_HISTORY_COUNT_SELECTOR))):
+        raise LoginUnverified('unrecognized_order_history')
+    return True
+
+
+def manual_login(config_path, browser_login=False, fresh=False):
+    session = None
+    stage = 'configuration'
+    try:
+        session = create_session(config_path, interactive=True, browser_login=browser_login)
+        print('Amazon login cookie file: ' + json.dumps(session.config.cookie_jar_path), file=sys.stderr)
+        stage = 'verify_existing'
+        verified = False
+        if not fresh and session.session.cookies:
+            try:
+                verified = verify_order_session(session)
+            except LoginRequired:
+                # A recognized challenge needs the explicit manual login handlers.
+                pass
+        if verified:
+            print('Amazon existing order-history session verified; no fresh sign-in was needed.', file=sys.stderr)
+        if not verified:
+            stage = 'sign_in'
+            print('Amazon sign-in starting with fresh in-memory cookies; saved cookies are unchanged.', file=sys.stderr)
+            session.session.cookies.clear()
+            session.username = session.config.username or input('Amazon email: ')
+            session.password = session.config.password or getpass.getpass('Amazon password: ')
+            session.login()
+            stage = 'verify_final'
+            if not verify_order_session(session):
+                raise LoginRequired('sign_in_required')
+        stage = 'save'
+        # Login requests never persist cookies. Publish only after verification,
+        # and refuse to overwrite a session another process saved in the meantime.
+        if not session._cookie_jar_unchanged_on_disk():
+            raise LoginUnverified('cookie_file_changed')
+        session._write_cookie_jar()
+        print('Amazon order-history session verified and saved; payment access was not checked. '
+              'Protect its cookie file as a password.')
+        return 0
+    except Exception as error:
+        reason = (str(error) if isinstance(error, LoginUnverified) else
+                  {'Amazon browser challenge': 'browser_challenge_required',
+                   'Amazon CAPTCHA challenge': 'human_challenge_required',
+                   'challenge_required': 'challenge_required'}.get(str(error), 'authentication_required')
+                  if isinstance(error, LoginRequired) else 'operation_failed')
+        error_kind = type(error).__name__
+        if error_kind not in {'LoginRequired', 'LoginUnverified', 'AmazonAuthSignInError', 'AmazonAuthError',
+                              'HTTPError', 'Timeout', 'TimeoutError', 'Error', 'EOFError', 'OSError'}:
+            error_kind = 'other'
+        browser_stage = getattr(session, 'bridge_browser_stage', None)
+        if browser_stage == 'browser_start':
+            reason = 'browser_sandbox_unavailable' if 'No usable sandbox' in str(error) else 'browser_start_failed'
+        response = getattr(error, 'response', None)
+        status = getattr(response, 'status_code', None)
+        print(json.dumps(dict(operation='login', stage=browser_stage or stage, reason=reason,
+                              error_kind=error_kind, status=status if isinstance(status, int) else None)), file=sys.stderr)
+        print('Amazon login did not complete; saved cookies were not replaced. Payment access was not checked.',
+              file=sys.stderr)
+        return LOGIN_REQUIRED_EXIT_CODE if isinstance(error, LoginRequired) else 1
+    finally:
+        if session is not None:
+            session.session.close()
+
+
 class NonInteractiveIO:
     def echo(self, msg, **kwargs):
         # Upstream messages can contain page text or account information.
@@ -663,12 +766,15 @@ def browser_auth_forms(config, session_class, origin):
             try:
                 os.environ.clear()
                 os.environ.update(environment)
+                self.amazon_session.bridge_browser_stage = 'browser_start'
+                print('Amazon headless challenge browser starting; no visible browser window will open.', file=sys.stderr)
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(
                         headless=True, chromium_sandbox=True, env=environment,
                         args=["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>",
                               "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic"])
                     try:
+                        self.amazon_session.bridge_browser_stage = 'browser_challenge'
                         # Chromium's own traffic has a dead-end proxy; only the
                         # guarded driver fetches above can reach HTTPS origins.
                         context = browser.new_context(service_workers="block", accept_downloads=False)
@@ -691,6 +797,7 @@ def browser_auth_forms(config, session_class, origin):
                 os.environ.clear()
                 os.environ.update(previous_environment)
             response = self.amazon_session.get(final_url, persist_cookies=True)
+            self.amazon_session.bridge_browser_stage = None
             self.clear_form()
             return response
 
@@ -784,19 +891,17 @@ def create_session(config_path, interactive=False, browser_login=False):
 
         def request(self, *args, **kwargs):
             self.last_response = None
+            if interactive:
+                kwargs['persist_cookies'] = False
             self.last_response = super().request(*args, **kwargs)
             # login() processes forms without checking the HTTP status first.
             # Do not prompt or treat error-page markup as authentication evidence.
             self.last_response.response.raise_for_status()
             return self.last_response
 
-    credentials = {}
-    if interactive:
-        credentials["username"] = config.username or input("Amazon email: ")
-        credentials["password"] = config.password or getpass.getpass("Amazon password: ")
     forms = browser_auth_forms(config, session_class, origin) if browser_login else None
     return ObservedSession(config=config, io=IODefault() if interactive else NonInteractiveIO(),
-                           debug=False, auth_forms=forms, **credentials)
+                           debug=False, auth_forms=forms)
 
 
 def load_history(config_path, look_back_days, account_only=False, transaction_evidence=False, outcomes=None, cancellations=None, capture=None):
@@ -1029,7 +1134,10 @@ def main(argv=None):
     mode.add_argument("--preflight", action="store_true", help="Verify package/schema without fetching account data.")
     mode.add_argument("--login", action="store_true", help="Interactive password/OTP login with the bridge's network restrictions.")
     mode.add_argument("--browser-login", action="store_true", help="Manual login with fixed, same-origin Chromium ACIC/JS challenge handlers.")
+    parser.add_argument("--fresh-login", action="store_true", help="With a login mode, skip session reuse and sign in with fresh in-memory cookies; preserve the saved file on failure.")
     args = parser.parse_args(argv)
+    if args.fresh_login and not (args.login or args.browser_login):
+        parser.error('--fresh-login requires --login or --browser-login')
     previous_logging_level = logging.root.manager.disable
     logging.disable(logging.CRITICAL)  # Upstream diagnostics can include account/page data.
     try:
@@ -1042,16 +1150,16 @@ def main(argv=None):
                 print("Amazon browser login requires an interactive terminal", file=sys.stderr)
                 return 1
             for package, version in (("playwright", "1.65.2"), ("greenlet", "3.5.6")):
-                if importlib.metadata.version(package) != version:
-                    raise RuntimeError("Install the reviewed browser requirements lock")
+                try:
+                    installed = importlib.metadata.version(package)
+                except importlib.metadata.PackageNotFoundError:
+                    installed = None
+                if installed != version:
+                    print(f'Amazon browser login requires {package}=={version} in the selected interpreter; '
+                          'use the environment installed from requirements-amazon-browser.txt.', file=sys.stderr)
+                    return 1
         if args.login or args.browser_login:
-            session = create_session(args.config_path, interactive=True, browser_login=args.browser_login)
-            try:
-                session.login()
-            finally:
-                session.session.close()
-            print("Amazon session saved; protect its cookie file as a password.")
-            return 0
+            return manual_login(args.config_path, args.browser_login, args.fresh_login)
         if args.look_back_days <= 0:
             raise ValueError("look-back-days must be positive")
         outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'}

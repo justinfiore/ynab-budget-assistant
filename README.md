@@ -110,7 +110,10 @@ python3 -m venv .venv-amazon-orders
 Use a **fresh virtual environment**, not an existing environment with extra plugins.
 The full dependency closure is version/hash-locked and wheel-only; installation
 fails where compatible wheels are unavailable. The guarded bridge login persists
-its session outside this project. Do not use the stock CLI for this workflow: it
+its session outside this project only after verifying order-history access; payment
+access is explicitly not checked. Rejected sessions start fresh in memory, and failed
+attempts preserve the saved cookies. Add `--fresh-login` to a login command to skip
+reuse of an otherwise valid session. Do not use the stock CLI for this workflow: it
 does not enforce the bridge's transport/configuration restrictions. Do not commit its
 config/cookies or place passwords, OTP secrets, or cookies in YAML. Supported
 Amazon credential environment variables are allowlisted without being printed.
