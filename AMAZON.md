@@ -47,7 +47,7 @@ enrichment journal to force recovery. Fixture tests do not contact Amazon.
 ## Disposable retrieval caches
 
 `retailers.amazon.cache.enabled` defaults to true and `retention_days` defaults
-to 10. Retention accepts only positive whole days. The two owner-only, locked,
+to 10. Retention accepts only positive whole days. The parsed owner-only, locked,
 atomically replaced files are `<resolved journal_file>.orders-cache.json` and
 `<resolved journal_file>.payments-cache.json`. They start empty. Qualified source
 facts populate their authoritative records; validated partial payment observations
@@ -55,6 +55,32 @@ populate separate non-authoritative groups. Order facts, refund notices, payment
 occurrences and observation groups remain separate from durable enrichment intent and cooldown state.
 No credentials, addresses, raw bridge responses, pages, YNAB snapshots or provider
 decisions belong in these files.
+
+The separate `<resolved journal_file>.payments-raw-cache.json` stores unchanged
+JSON transaction rows before financial parsing, including rows the parser rejects.
+It excludes page envelopes, authentication pages and pagination tokens. This file
+contains private account data and must not be printed, committed, or shared as a
+debug log. It uses mode 0600, POSIX locks compatible with Java, atomic replacement,
+a 32 MiB/1,000-row bound, and scope based on config/session paths, Amazon origin
+and Household selection. Unknown or unsafe existing files are not overwritten.
+The bridge validates this storage before contacting Amazon when recording is enabled.
+
+Raw rows use the same source-date cutoff described below, not a new capture-time
+TTL. Only date extraction is needed before storage; the other source fields remain
+unchanged. Missing, invalid, future and expired dates are not persisted. Repeated
+captures do not renew source dates or add duplicate occurrences. Raw capture is
+enabled with the existing cache setting for non-dry-run payment requests. It does
+not capture legacy HTML payment rows or unsuccessful/unrecognized responses.
+
+For offline parser iteration, invoke the same Python bridge/config with
+`--raw-payment-cache <resolved journal_file>.payments-raw-cache.json`,
+`--cache-retention-days <configured retention_days>` and `--replay-payments`.
+Include `--account-only` if it was used for capture. Replay makes no network or
+login calls and does not write cookies, caches, cooldown or YNAB. Its JSON is a
+diagnostic report, deliberately not an acquisition envelope accepted by the app.
+It filters expired records on read; physical raw-cache pruning occurs on the next
+live cache-maintenance pass. Raw data never grants financial write authority.
+Safe field diagnostics log only fixed presence/type/format failure counts.
 
 Expiry uses UTC calendar dates from the source, never retrieval time. With ten
 days of retention, a December 1 order expires at December 11 00:00 UTC even when
@@ -100,11 +126,11 @@ Scope includes the source/session location, selected purchase source, Household
 setting, mailbox/CSV identity, lookback and evidence opt-ins, without credential
 values. Incompatible scopes are unavailable. **When an upstream account changes
 in place at the same config/session path, stop the updater and discard only these
-two disposable cache documents before restarting.** Do not delete the journal
+three disposable cache documents before restarting.** Do not delete the journal
 or cooldown. Paths cannot detect that account switch without a new request.
 
 Setting `cache.enabled: false` bypasses reads, ordinary maintenance and fallback.
-The next non-dry run independently disposes of the two safe documents under their
+The next non-dry run independently disposes of the three safe documents under their
 protected locks, even during cooldown or manual Amazon pause. Missing files are a
 no-op; unsafe paths or failed deletion remain unused and produce a diagnostic.
 Dry-run neither deletes them nor creates disposal locks. Deletion does not erase

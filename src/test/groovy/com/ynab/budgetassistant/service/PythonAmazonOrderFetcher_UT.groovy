@@ -12,6 +12,42 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         amazonPythonExecutable:'python', amazonPythonBridgeScript:'bridge.py', amazonPythonConfigPath:'upstream.yml',
         amazonPythonTimeoutSeconds:5, amazonPythonMaxOutputBytes:16384, lookBackDays:7)
 
+    def 'raw payment cache flags require evidence caching and a non dry run'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = evidence
+        config.amazonCacheEnabled = cached
+        config.dryRun = dry
+        config.amazonJournalFile = 'private directory/journal.json'
+        config.amazonCacheRetentionDays = 17
+        def runner = Mock(ProcessRunner)
+
+        when:
+        new PythonAmazonOrderFetcher(config, runner).fetchOutcomes()
+
+        then:
+        1 * runner.run({ List<String> command ->
+            assert command.contains('--transaction-evidence') == evidence
+            assert command.contains('--raw-payment-cache') == expected
+            assert command.contains('--cache-retention-days') == expected
+            if (expected) {
+                assert command[command.indexOf('--raw-payment-cache') + 1] == 'private directory/journal.json.payments-raw-cache.json'
+                assert command[command.indexOf('--cache-retention-days') + 1] == '17'
+            }
+            true
+        }, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT, 1, '', '')
+
+        where:
+        evidence | cached | dry   | expected
+        true     | true   | false | true
+        true     | true   | true  | false
+        true     | false  | false | false
+        true     | false  | true  | false
+        false    | true   | false | false
+        false    | true   | true  | false
+        false    | false  | false | false
+        false    | false  | true  | false
+    }
+
     def 'maps v3 orders with expense sign, default quantity and conflict-safe duplicate handling'() {
         expect:
         def orders = new PythonAmazonOrderFetcher(config).mapEnvelope(resource('complete-envelope'))
@@ -193,6 +229,42 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         messages.count { it.startsWith('Amazon payment request:') } == 1
         messages.any { it.contains('operation=parse_page error=AmazonAuthError location=payments') && it.contains('alerts=2') }
         !messages.join('\n').contains('private-')
+
+        cleanup:
+        logger.detachAppender(appender)
+    }
+
+    def 'payment field diagnostics accept only exact keys and bounded integer counts'() {
+        given:
+        Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
+        def appender = new ListAppender()
+        appender.start()
+        logger.addAppender(appender)
+        Map fields = ['date_missing','date_invalid','date_future','amount_missing','amount_invalid',
+            'currency_unknown','currency_unsupported','status_missing','status_unrecognized','method_missing',
+            'method_invalid','digits_missing','digits_invalid','order_missing','order_multiple'].collectEntries { [(it):0] }
+        Map diagnostic = [transport:'requests',operation:'payment_fields',rows:1000,fields:fields + [date_missing:1000]]
+        def candidates = [diagnostic, diagnostic + [rows:0,fields:fields],
+            diagnostic + [secret:'private-extra'], diagnostic + [transport:'private-transport'],
+            diagnostic + [fields:fields + [secret:1]], diagnostic + [fields:fields.findAll { it.key != 'date_missing' }],
+            diagnostic + [fields:'private-fields']]
+        [-1,1001,1.5,'private-count',true,null,2147483648L].each { invalid ->
+            candidates << diagnostic + [rows:invalid]
+            candidates << diagnostic + [fields:fields + [date_missing:invalid]]
+        }
+        String stderr = candidates.collect { new ObjectMapper().writeValueAsString(it) }.join('\n')
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
+
+        when:
+        new PythonAmazonOrderFetcher(config,runner).fetchOutcomes()
+
+        then:
+        def messages = appender.list*.formattedMessage
+        messages.count { it.startsWith('Amazon payment fields:') } == 2
+        messages.any { it.contains('rows=1000') && it.contains('date_missing=1000') }
+        messages.any { it.contains('rows=0') && it.contains('date_missing=0') }
+        !messages.join('\n').contains('private-')
+        !messages.any { it.startsWith('Amazon payment request:') }
 
         cleanup:
         logger.detachAppender(appender)

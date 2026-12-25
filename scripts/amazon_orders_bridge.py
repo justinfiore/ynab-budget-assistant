@@ -11,6 +11,8 @@ import logging
 import os
 import re
 import hashlib
+import stat
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 import sys
@@ -41,6 +43,102 @@ class CaptureStopped(ValueError):
     def __init__(self, reason):
         self.reason = reason
         super().__init__(reason)
+
+
+class RawPaymentCache:
+    """Owner-only, source-dated JSON rows; never authoritative payment evidence."""
+    LIMIT = 32 * 1024 * 1024
+
+    def __init__(self, path, config_path, config, retention_days, account_only=False):
+        if retention_days <= 0:
+            raise ValueError('Invalid raw cache retention')
+        self.path = os.path.abspath(path)
+        self.config = config
+        self.retention_days = retention_days
+        self.scope = hashlib.sha256(json.dumps([os.path.realpath(config_path),
+            os.path.realpath(os.path.expanduser(config.cookie_jar_path)), config.constants.BASE_URL,
+            account_only], separators=(',', ':')).encode()).hexdigest()
+
+    def access(self, incoming=None):
+        import fcntl
+
+        def opened(path, flags):
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+                os.close(fd)
+                raise ValueError('Unsafe raw cache file')
+            return fd
+
+        if incoming is not None:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        lock = opened(self.path + '.lock', os.O_RDONLY if incoming is None else os.O_RDWR | os.O_CREAT)
+        temporary = None
+        try:
+            fcntl.lockf(lock, (fcntl.LOCK_SH if incoming is None else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            document = dict(version=1, scope=self.scope, records={})
+            try:
+                fd = opened(self.path, os.O_RDONLY)
+            except FileNotFoundError:
+                if incoming is None:
+                    raise
+            else:
+                with os.fdopen(fd, 'rb') as stream:
+                    content = stream.read(self.LIMIT + 1)
+                if len(content) > self.LIMIT:
+                    raise ValueError('Raw cache size limit')
+                document = json.loads(content)
+            if (not isinstance(document, dict) or set(document) != {'version', 'scope', 'records'} or
+                    document['version'] != 1 or document['scope'] != self.scope or
+                    not isinstance(document['records'], dict) or len(document['records']) > 4000):
+                raise ValueError('Incompatible raw cache')
+            today = dt.datetime.now(dt.timezone.utc).date()
+            cutoff = today - dt.timedelta(days=self.retention_days)
+            retained = {}
+            for key, record in document['records'].items():
+                if (not isinstance(record, dict) or set(record) != {'source_date', 'row', 'multiplicity'} or
+                        not isinstance(record['row'], dict) or type(record['multiplicity']) is not int or
+                        not 1 <= record['multiplicity'] <= 1000 or
+                        key != hashlib.sha256(json.dumps(record['row'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()):
+                    raise ValueError('Invalid raw cache record')
+                date = dt.date.fromisoformat(record['source_date'])
+                if cutoff < date <= today:
+                    retained[key] = record
+            if incoming is not None:
+                if not isinstance(incoming, list) or len(incoming) > 1000:
+                    raise ValueError('Invalid raw payment rows')
+                counts = {}
+                for row in incoming:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        date = date_value(self.config.constants.parse_date(row.get('formattedDate')))
+                    except Exception:
+                        date = None
+                    if not date or not cutoff < date <= today:
+                        continue
+                    key = hashlib.sha256(json.dumps(row, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                    counts[key] = counts.get(key, 0) + 1
+                    retained[key] = dict(source_date=str(date), row=row,
+                        multiplicity=max(counts[key], retained.get(key, {}).get('multiplicity', 0)))
+                document['records'] = retained
+                content = json.dumps(document, separators=(',', ':')).encode()
+                if sum(record['multiplicity'] for record in retained.values()) > 1000 or len(content) > self.LIMIT:
+                    raise ValueError('Raw cache size limit')
+                fd, temporary = tempfile.mkstemp(prefix='.amazon-raw-', dir=os.path.dirname(self.path))
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, self.path)
+                temporary = None
+            if sum(record['multiplicity'] for record in retained.values()) > 1000:
+                raise ValueError('Raw cache row limit')
+            return [record['row'] for record in retained.values() for _ in range(record['multiplicity'])]
+        finally:
+            if temporary is not None:
+                os.unlink(temporary)
+            os.close(lock)
 
 
 class PaymentCapture:
@@ -229,7 +327,7 @@ def financial_evidence(order):
             "conflicting_source": value(order, "bridge_conflicting_summary") is True}
 
 
-def payment_history(session, days, order_id=None):
+def payment_history(session, days, order_id=None, replay_rows=None):
     """Bound pages locally and inspect orderData BEFORE upstream first-reference flattening."""
     from amazonorders.transactions import TransactionsPage
     from types import SimpleNamespace
@@ -358,6 +456,13 @@ def payment_history(session, days, order_id=None):
             self.details["operation"] = "rows"
             if not isinstance(records, list) or len(records) > 1000:
                 raise CaptureStopped("schema_failure")
+            # Save unchanged JSON records before normalizing any financial facts.
+            if self.layout == 'json' and replay_rows is None and getattr(capture, 'raw_cache', None):
+                capture.raw_cache.access(records)
+            fields = dict.fromkeys(('date_missing', 'date_invalid', 'date_future', 'amount_missing',
+                'amount_invalid', 'currency_unknown', 'currency_unsupported', 'status_missing',
+                'status_unrecognized', 'method_missing', 'method_invalid', 'digits_missing',
+                'digits_invalid', 'order_missing', 'order_multiple'), 0)
             result, self.raw_observations = [], []
             for row in records:
                 if not isinstance(row, dict):
@@ -390,6 +495,19 @@ def payment_history(session, days, order_id=None):
                 digits = digits.get("lastDigits") if isinstance(digits, dict) else None
                 identity = "python:" + method + ":" + digits if re.fullmatch(r"[a-z0-9 -]{1,80}", method) and isinstance(digits, str) and re.fullmatch(r"\d{4}", digits) else None
                 status = {"Completed": "settled", "Settled": "settled", "Pending": "pending"}.get(row.get("status"), "unknown") if isinstance(row.get('status'), str) else 'unknown'
+                checks = dict(date_missing=row.get('formattedDate') is None,
+                    date_invalid=row.get('formattedDate') is not None and date is None,
+                    date_future=date is not None and date > dt.date.today(),
+                    amount_missing=raw_amount is None, amount_invalid=raw_amount is not None and amount is None,
+                    currency_unknown=currency is None, currency_unsupported=currency is not None and currency != 'USD',
+                    status_missing=row.get('status') is None, status_unrecognized=row.get('status') is not None and status == 'unknown',
+                    method_missing=payment.get('paymentMethodName') is None,
+                    method_invalid=payment.get('paymentMethodName') is not None and re.fullmatch(r'[a-z0-9 -]{1,80}', method) is None,
+                    digits_missing=digits is None,
+                    digits_invalid=digits is not None and (not isinstance(digits, str) or re.fullmatch(r'\d{4}', digits) is None),
+                    order_missing=not ids, order_multiple=len(ids) > 1 or len(references) > 1)
+                for key, invalid in checks.items():
+                    fields[key] += int(invalid)
                 source_id = row.get("transactionId")
                 source_id = source_id if isinstance(source_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", source_id) else None
                 observation = dict(order_ids=ids, date=str(date) if date else None, signed_cents=amount,
@@ -404,6 +522,8 @@ def payment_history(session, days, order_id=None):
                 result.append(SimpleNamespace(completed_date=date, grand_total=Decimal(amount) / 100 if amount is not None else None,
                     order_number=ids[0] if len(ids) == 1 else None, payment_method=method, payment_method_last_4=digits,
                     bridge_pending=not valid))
+            print(json.dumps(dict(transport='requests', operation='payment_fields', rows=len(records), fields=fields),
+                             separators=(',', ':')), file=sys.stderr)
             return result
 
         def _parse_transaction_form_tag(self, tag):
@@ -476,7 +596,11 @@ def payment_history(session, days, order_id=None):
             key: 0 for key in ("form", "data", "container", "rows", "signin", "password", "captcha", "alerts")})
         try:
             capture.check_deadline()
-            loaded, cursor = page.get_page(session, url, cursor)
+            if replay_rows is not None:
+                page.layout = 'json'
+                loaded, cursor = page._parse_transaction_list(replay_rows), {'offline': True}
+            else:
+                loaded, cursor = page.get_page(session, url, cursor)
         except Exception as error:
             capture.failure(error)
             payment_diagnostic(capture, page.status, page.layout, details=page.details, error=error)
@@ -1092,6 +1216,10 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
     capture = capture or PaymentCapture(look_back_days, requested=transaction_evidence)
     session.bridge_capture = capture
     config = session.config
+    if getattr(capture, 'raw_cache_settings', None):
+        path, retention = capture.raw_cache_settings
+        capture.raw_cache = RawPaymentCache(path, config_path, config, retention, account_only)
+        capture.raw_cache.access([])  # Validate storage and expire records before any network request.
     orders_class = getattr(importlib.import_module("amazonorders.orders"), "AmazonOrders")
     auth_errors = importlib.import_module("amazonauth.exception")
     try:
@@ -1313,10 +1441,13 @@ def main(argv=None):
     parser.add_argument("--transaction-evidence", action="store_true", help="Retrieve bounded payment events in this authenticated session.")
     parser.add_argument("--capture-mode", choices=("history", "first_page"), default="history")
     parser.add_argument("--timeout-seconds", type=int, default=300, help="Hard caller budget; reserve time for result serialization.")
+    parser.add_argument('--raw-payment-cache', help='Protected raw JSON transaction cache; no page-level auth or cursor tokens.')
+    parser.add_argument('--cache-retention-days', type=int, default=10, help='Expire raw rows by source date, matching the parsed cache.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Verify package/schema without fetching account data.")
     mode.add_argument("--login", action="store_true", help="Interactive password/OTP login with the bridge's network restrictions.")
     mode.add_argument("--browser-login", action="store_true", help="Manual login with fixed Chromium ACIC/JS handlers and cross-host HTTPS challenge resources.")
+    mode.add_argument('--replay-payments', action='store_true', help='Offline parser report from raw cache; no login, network or cache writes.')
     parser.add_argument("--fresh-login", action="store_true", help="With a login mode, skip session reuse and sign in with fresh in-memory cookies; preserve the saved file on failure.")
     args = parser.parse_args(argv)
     if args.fresh_login and not (args.login or args.browser_login):
@@ -1345,9 +1476,28 @@ def main(argv=None):
             return manual_login(args.config_path, args.browser_login, args.fresh_login)
         if args.look_back_days <= 0:
             raise ValueError("look-back-days must be positive")
+        if args.replay_payments:
+            if not args.raw_payment_cache:
+                raise ValueError('Offline replay requires a raw payment cache')
+            session = create_session(args.config_path)
+            cache = RawPaymentCache(args.raw_payment_cache, args.config_path, session.config,
+                                    args.cache_retention_days, args.account_only)
+            capture = PaymentCapture(args.look_back_days, 'first_page', True, args.timeout_seconds)
+            session.bridge_capture = capture
+            try:
+                payment_history(session, args.look_back_days, replay_rows=cache.access())
+            except CaptureStopped as error:
+                capture.failure(error)
+            # Deliberately not a schema-v3 acquisition envelope: an offline replay
+            # cannot become new production payment authority or clear cooldown.
+            print(json.dumps(dict(replay=True, payment_capture=capture.data,
+                                  payment_observations=capture.rows()), separators=(',', ':')))
+            return 0
         outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'}
         cancellations = {}
         capture = PaymentCapture(args.look_back_days, args.capture_mode, args.transaction_evidence, args.timeout_seconds)
+        if args.raw_payment_cache and args.transaction_evidence:
+            capture.raw_cache_settings = (args.raw_payment_cache, args.cache_retention_days)
         history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations, capture)
         envelope = {'schema_version': SCHEMA_VERSION, 'orders': history_records(history, args.look_back_days, outcomes),
                     'outcomes': outcomes, 'payment_capture': capture.data, 'payment_observations': capture.rows(),

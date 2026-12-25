@@ -14,7 +14,7 @@ class AmazonCacheDisposal {
     static void disposeIfDisabled(Configuration config) {
         if (config.amazonCacheEnabled || config.isDryRun()) return
         Path journal = Paths.get(config.amazonJournalFile).toAbsolutePath().normalize()
-        ['.orders-cache.json', '.payments-cache.json'].each { suffix ->
+        ['.orders-cache.json', '.payments-cache.json', '.payments-raw-cache.json'].each { suffix ->
             Path path = journal.resolveSibling(journal.fileName.toString() + suffix)
             try {
                 // Do not create a directory or lock for an absent document.

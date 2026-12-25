@@ -9,6 +9,7 @@ import sys
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 SPEC = importlib.util.spec_from_file_location("bridge", "scripts/amazon_orders_bridge.py")
@@ -1047,6 +1048,101 @@ class BridgeTests(unittest.TestCase):
                 self.assertNotIn('fixture-password', errors.getvalue())
                 with open(cookie_path) as cookies:
                     self.assertEqual('{}', cookies.read())
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders') and os.name == 'posix', 'requires pinned runtime and POSIX locks')
+    @patch.dict(os.environ, {}, clear=True)
+    def test_raw_payments_preserve_unparsed_rows_expire_by_source_date_and_replay_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = os.path.join(directory, 'config.yml')
+            cookie_path = os.path.join(directory, 'cookies.json')
+            raw_path = os.path.join(directory, 'payments-raw-cache.json')
+            with open(config_path, 'w') as config:
+                json.dump({'cookie_jar_path': cookie_path}, config)
+            config = bridge.create_session(config_path).config
+            cache = bridge.RawPaymentCache(raw_path, config_path, config, 10)
+            today = dt.datetime.now(dt.timezone.utc).date()
+            def row(age):
+                return dict(formattedDate=(today - dt.timedelta(days=age)).strftime('%B %d, %Y'),
+                    formattedAmount='-$17.29', unknownNested={'untouched': ['private-extra', 7]})
+            current, edge = row(0), row(9)
+            session, calls = self.payment_session([self.payment_page([current], True, 'private-cursor')])
+            session.config = config
+            session.bridge_capture = bridge.PaymentCapture(30, 'first_page')
+            session.bridge_capture.raw_cache = cache
+            with redirect_stderr(io.StringIO()), self.assertRaises(bridge.CaptureStopped):
+                bridge.payment_history(session, 30)
+            self.assertEqual(1, len(calls))
+            self.assertEqual([current], cache.access())  # Survives semantic parsing failure.
+            self.assertCountEqual([current, current, edge], cache.access([
+                current, current, edge, row(10), row(-1), dict(formattedDate='not-a-date')]))
+            self.assertCountEqual([current, current, edge], cache.access([current]))
+            self.assertEqual(0o600, os.stat(raw_path).st_mode & 0o777)
+            self.assertEqual(0o600, os.stat(raw_path + '.lock').st_mode & 0o777)
+            before = Path(raw_path).read_bytes()
+            before_mtime = os.stat(raw_path).st_mtime_ns
+            output, errors = io.StringIO(), io.StringIO()
+            with patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Offline replay made a request')), \
+                    redirect_stdout(output), redirect_stderr(errors):
+                code = bridge.main(['--config-path', config_path, '--raw-payment-cache', raw_path,
+                                    '--cache-retention-days', '10', '--replay-payments'])
+            self.assertEqual(0, code)
+            result = json.loads(output.getvalue())
+            self.assertTrue(result['replay'])
+            self.assertNotIn('schema_version', result)
+            self.assertEqual(3, result['payment_capture']['rejected_rows'])
+            fields = next(json.loads(line)['fields'] for line in errors.getvalue().splitlines()
+                          if json.loads(line).get('operation') == 'payment_fields')
+            self.assertEqual(3, fields['status_missing'])
+            self.assertEqual(3, fields['method_missing'])
+            self.assertEqual(3, fields['digits_missing'])
+            self.assertNotIn('private-extra', output.getvalue() + errors.getvalue())
+            self.assertFalse(os.path.exists(cookie_path))
+            self.assertEqual(before, Path(raw_path).read_bytes())
+            self.assertEqual(before_mtime, os.stat(raw_path).st_mtime_ns)
+            real_datetime = dt.datetime
+            class Tomorrow(real_datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return real_datetime.combine(today + dt.timedelta(days=1), dt.time(), dt.timezone.utc)
+            with patch.object(bridge.dt, 'datetime', Tomorrow):
+                self.assertEqual([current, current], cache.access())
+                self.assertEqual([current, current], cache.access([]))
+            class Expired(real_datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return real_datetime.combine(today + dt.timedelta(days=10), dt.time(), dt.timezone.utc)
+            with patch.object(bridge.dt, 'datetime', Expired):
+                self.assertEqual([], cache.access([current]))
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders') and os.name == 'posix', 'requires pinned runtime and POSIX locks')
+    @patch.dict(os.environ, {}, clear=True)
+    def test_raw_payment_cache_rejects_unsafe_or_incompatible_state_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = os.path.join(directory, 'config.yml')
+            path = os.path.join(directory, 'raw.json')
+            with open(config_path, 'w') as stream:
+                json.dump({'cookie_jar_path': os.path.join(directory, 'cookies.json')}, stream)
+            config = bridge.create_session(config_path).config
+            cache = bridge.RawPaymentCache(path, config_path, config, 10)
+            cache.access([])
+            original = Path(path).read_bytes()
+            with self.assertRaises(ValueError):
+                bridge.RawPaymentCache(path, config_path, config, 10, account_only=True).access([])
+            os.chmod(path, 0o644)
+            with self.assertRaises(ValueError):
+                cache.access([])
+            os.chmod(path, 0o600)
+            with patch.object(bridge.os, 'replace', side_effect=OSError('fixture atomic write failure')):
+                with self.assertRaises(OSError):
+                    cache.access([])
+            self.assertEqual(original, Path(path).read_bytes())
+            self.assertFalse(any(name.startswith('.amazon-raw-') for name in os.listdir(directory)))
+            target = path + '.saved'
+            os.rename(path, target)
+            os.symlink(target, path)
+            with self.assertRaises(OSError):
+                cache.access([])
+            self.assertEqual(original, Path(target).read_bytes())
 
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
         for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:

@@ -44,6 +44,10 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                                 '--timeout-seconds', String.valueOf(config.amazonPythonTimeoutSeconds)]
         if (!config.amazonPythonIncludeHouseholdOrders) command.add('--account-only')
         if (config.isAmazonTransactionEvidenceEnabled()) command.add('--transaction-evidence')
+        if (config.isAmazonTransactionEvidenceEnabled() && config.amazonCacheEnabled && !config.isDryRun()) {
+            command.addAll(['--raw-payment-cache', config.amazonJournalFile + '.payments-raw-cache.json',
+                            '--cache-retention-days', String.valueOf(config.amazonCacheRetentionDays)])
+        }
         processRunner.run(command, Duration.ofSeconds(config.amazonPythonTimeoutSeconds), config.amazonPythonMaxOutputBytes)
     }
 
@@ -69,6 +73,17 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             if (line.length() > 1024) return
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
+                if (d.operation == 'payment_fields') {
+                    if (d.keySet() != (['transport','operation','rows','fields'] as Set) || d.transport != 'requests' ||
+                        !(d.rows instanceof Integer) || d.rows < 0 || d.rows > 1000 ||
+                        !(d.fields instanceof Map) || d.fields.keySet() != (['date_missing','date_invalid','date_future',
+                            'amount_missing','amount_invalid','currency_unknown','currency_unsupported','status_missing',
+                            'status_unrecognized','method_missing','method_invalid','digits_missing','digits_invalid',
+                            'order_missing','order_multiple'] as Set) ||
+                        d.fields.values().any { !(it instanceof Integer) || it < 0 || it > 1000 }) return
+                    logger.info('Amazon payment fields: rows={} fields={}', d.rows, d.fields)
+                    return
+                }
                 if (d.keySet() != (['transport','stage','method','status','layout','page_count','validated_rows','rejected_rows','observations','health','stop_reason',
                                    'operation','error_kind','location','structure'] as Set) ||
                     d.transport != 'requests' || d.method != 'POST' || !(d.stage in AmazonPaymentObservations.STAGES) ||
