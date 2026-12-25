@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Machine-readable, non-interactive adapter for amazon-orders history."""
 import argparse
+import base64
 import datetime as dt
 import getpass
 import importlib
@@ -738,8 +739,10 @@ def browser_auth_forms(config, session_class, origin):
             started = time.monotonic()
             page = None
             counts = dict(requests=0, completed=0, blocked_origin=0, blocked_redirect=0,
-                          http_errors=0, fetch_failures=0, allowed_cross_origin=0)
+                          http_errors=0, fetch_failures=0, allowed_cross_origin=0, allowed_redirect=0)
             last_status = None
+            redirect_stop = 'none'
+            redirect_chains = {}
             destinations = []
             destinations_truncated = False
             browser_response = None
@@ -793,7 +796,8 @@ def browser_auth_forms(config, session_class, origin):
                     challenge='js' if isinstance(self, PlaywrightJSAuthForm) else 'acic',
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     timeout_seconds=config.browser_timeout, location=location,
-                    last_status=last_status, requests=counts, page_probe=probe, page_state=state,
+                    last_status=last_status, requests=counts, redirect_stop=redirect_stop,
+                    page_probe=probe, page_state=state,
                     destinations=destinations if summary else [],
                     destinations_truncated=destinations_truncated if summary else False)), file=sys.stderr)
 
@@ -811,27 +815,32 @@ def browser_auth_forms(config, session_class, origin):
                            if key in {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR",
                                       "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ"}}
 
-            def forward(route):
-                nonlocal last_status, destinations_truncated
+            def forward(event):
+                nonlocal last_status, destinations_truncated, redirect_stop
+                request = event['request']
+                request_id = event['requestId']
+                url, method = request['url'], request['method']
+                navigation = event['resourceType'] == 'Document'
+                resource = event['resourceType'].lower()
+                hops, deadline = redirect_chains.pop(event.get('redirectedRequestId'),
+                    (0, time.monotonic() + config.browser_timeout))
                 counts['requests'] += 1
                 # Challenge resources may live on other HTTPS hosts. Initial and
                 # final URLs, and all requests-based credentials, remain Amazon-only.
-                permitted = allowed(route.request.url, same_origin=(self._credentials_entered or
-                    route.request.is_navigation_request()))
-                target = urlsplit(route.request.url)
+                permitted = allowed(url, same_origin=(self._credentials_entered or navigation or hops > 0))
+                target = urlsplit(url)
                 if permitted and target.hostname != origin.hostname:
                     counts['allowed_cross_origin'] += 1
                 if not permitted or target.hostname != origin.hostname:
-                    resource = route.request.resource_type
                     destination = dict(allowed=permitted,
-                        method=route.request.method if route.request.method in
+                        method=method if method in
                             ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS') else 'other',
                         scheme=target.scheme if target.scheme in ('http', 'https') else 'other',
                         hostname=target.hostname,
                         port=target.port if target.port is not None else {'http': 80, 'https': 443}.get(target.scheme),
                         resource_type=resource if resource in {'document', 'stylesheet', 'image', 'media', 'font',
                             'script', 'texttrack', 'xhr', 'fetch', 'eventsource', 'websocket', 'manifest'} else 'other',
-                        navigation=route.request.is_navigation_request())
+                        navigation=navigation)
                     if destination not in destinations:
                         if len(destinations) < 10:
                             destinations.append(destination)
@@ -839,12 +848,23 @@ def browser_auth_forms(config, session_class, origin):
                             destinations_truncated = True
                 if not permitted:
                     counts['blocked_origin'] += 1
-                    route.abort()
+                    cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'BlockedByClient'})
                     return
-                # Chromium does not re-route every HTTP redirect. Never let an
-                # intercepted request follow a redirect outside this guard.
+                # CDP pauses every hop, unlike context.route. Chromium retains
+                # normal URL, cookie and POST/GET redirect semantics, but only
+                # the driver can make network requests, one checked hop at a time.
                 try:
-                    response = route.fetch(max_redirects=0, timeout=config.browser_timeout * 1000)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        redirect_stop = 'deadline'
+                        raise TimeoutError('Browser redirect deadline exceeded')
+                    data = None
+                    if request.get('hasPostData'):
+                        if 'postData' not in request:
+                            raise ValueError('Browser request body unavailable')
+                        data = request['postData'].encode('utf-8')
+                    response = context.request.fetch(url, method=method, headers=request['headers'], data=data,
+                        max_redirects=0, max_retries=0, ignore_https_errors=False, timeout=remaining * 1000)
                 except Exception:
                     counts['fetch_failures'] += 1
                     raise
@@ -852,11 +872,28 @@ def browser_auth_forms(config, session_class, origin):
                 last_status = response.status
                 if response.status >= 400:
                     counts['http_errors'] += 1
-                if 300 <= response.status < 400:
-                    counts['blocked_redirect'] += 1
-                    route.abort()
-                else:
-                    route.fulfill(response=response)
+                try:
+                    if 300 <= response.status < 400:
+                        location = response.headers.get('location')
+                        reason = ('unsupported_status' if response.status not in (301, 302, 303, 307, 308) else
+                            'missing_location' if not location else
+                            'hop_limit' if hops >= 10 else
+                            'origin' if not allowed(url) or not allowed(urljoin(url, location)) else 'none')
+                        if reason != 'none':
+                            redirect_stop = reason
+                            counts['blocked_redirect'] += 1
+                            cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'BlockedByClient'})
+                            return
+                        redirect_chains[request_id] = (hops + 1, deadline)
+                        counts['allowed_redirect'] += 1
+                    # APIRequestContext returns decoded bytes. Do not tell Chromium
+                    # to decompress them again or use the compressed wire length.
+                    headers = [header for header in response.headers_array if header['name'].lower() not in
+                               ('content-encoding', 'content-length', 'transfer-encoding')]
+                    cdp.send('Fetch.fulfillRequest', dict(requestId=request_id, responseCode=response.status,
+                        responseHeaders=headers, body=base64.b64encode(response.body()).decode('ascii')))
+                finally:
+                    response.dispose()
 
             # The Playwright Node driver also performs HTTP requests and must
             # not inherit executable overrides, NODE_OPTIONS or TLS overrides.
@@ -879,10 +916,12 @@ def browser_auth_forms(config, session_class, origin):
                         context = browser.new_context(service_workers="block", accept_downloads=False)
                         context.set_default_timeout(config.browser_timeout * 1000)
                         context.set_default_navigation_timeout(config.browser_timeout * 1000)
-                        context.route("**/*", forward)
                         context.route_web_socket("**/*", lambda socket: socket.close())
                         self._inject_cookies(context, last_response.url)
                         page = context.new_page()
+                        cdp = context.new_cdp_session(page)
+                        cdp.on('Fetch.requestPaused', forward)
+                        cdp.send('Fetch.enable', {'patterns': [{'urlPattern': '*', 'requestStage': 'Request'}]})
                         self._document = None
                         page.on('response', lambda document: self._remember_document(page, document))
                         self.amazon_session.bridge_browser_stage = 'browser_navigation'

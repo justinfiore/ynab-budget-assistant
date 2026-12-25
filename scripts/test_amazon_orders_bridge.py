@@ -765,14 +765,12 @@ class BridgeTests(unittest.TestCase):
                         nonlocal browser_submitted
                         if blocked == 'browser_credential_egress':
                             for method in ('GET', 'POST'):
-                                route = MagicMock()
-                                route.request.url = 'https://collector.invalid/steal?private-password'
-                                route.request.method = method
-                                route.request.resource_type = 'fetch'
-                                route.request.is_navigation_request.return_value = False
-                                handlers['http'](route)
-                                route.abort.assert_called_once()
-                                route.fetch.assert_not_called()
+                                before = context.request.fetch.call_count
+                                handlers['http'](dict(requestId=method, resourceType='Fetch', request=dict(
+                                    url='https://collector.invalid/steal?private-password', method=method, headers={})))
+                                self.assertEqual(before, context.request.fetch.call_count)
+                                cdp.send.assert_called_with('Fetch.failRequest',
+                                    {'requestId': method, 'errorReason': 'BlockedByClient'})
                             raise ValueError('Fixture credential egress blocked')
                         browser_submitted = True
                         page.url = 'https://www.amazon.com/refreshed'
@@ -784,33 +782,37 @@ class BridgeTests(unittest.TestCase):
                 context.cookies.return_value = [{"name": "fixture-session", "value": "refreshed",
                                                 "domain": "www.amazon.com", "path": "/", "secure": True}]
                 handlers = {}
-                context.route.side_effect = lambda pattern, handler: handlers.update(http=handler)
+                cdp = context.new_cdp_session.return_value
+                cdp.on.side_effect = lambda event, handler: handlers.update(http=handler)
                 context.route_web_socket.side_effect = lambda pattern, handler: handlers.update(socket=handler)
 
                 def navigate(url):
-                    route = MagicMock()
-                    route.request.url = url if password_case or blocked in (None, "redirect", "final_host", "many_hosts") or blocked.endswith('_timeout') else blocked
-                    route.request.method = 'GET'
-                    route.request.resource_type = 'script'
-                    route.request.is_navigation_request.return_value = False
+                    request = dict(url=url if password_case or blocked in (None, "redirect", "final_host", "many_hosts") or blocked.endswith('_timeout') else blocked,
+                                   method='GET', headers={})
+                    event = dict(requestId='fixture', resourceType='Script', request=request)
                     if blocked in ('challenge_post', 'challenge_navigation'):
-                        route.request.url = 'https://fixture.token.awswaf.com/private-token'
-                        route.request.method = 'POST'
-                        route.request.resource_type = 'fetch'
-                        route.request.is_navigation_request.return_value = blocked == 'challenge_navigation'
-                    route.fetch.return_value.status = 302 if blocked == "redirect" else 200
+                        request.update(url='https://fixture.token.awswaf.com/private-token', method='POST')
+                        event['resourceType'] = 'Document' if blocked == 'challenge_navigation' else 'Fetch'
+                    response = context.request.fetch.return_value
+                    response.status = 302 if blocked == 'redirect' else 200
+                    response.headers = {'location': 'https://collector.invalid/private-redirect'} if blocked == 'redirect' else {}
+                    response.headers_array = []
+                    response.body.return_value = b'fixture'
                     if blocked == 'fetch_timeout':
-                        route.fetch.side_effect = TimeoutError('private-fetch-details')
-                    route.abort.side_effect = ValueError("Fixture blocked request")
+                        context.request.fetch.side_effect = TimeoutError('private-fetch-details')
+                    def send(method, params):
+                        if method == 'Fetch.failRequest':
+                            raise ValueError('Fixture blocked request')
+                    cdp.send.side_effect = send
                     if blocked == 'many_hosts':
                         for index in range(12):
-                            route.request.url = f'https://cdn{index}.invalid/private-path'
-                            handlers['http'](route)
-                        route.abort.assert_not_called()
+                            request['url'] = f'https://cdn{index}.invalid/private-path'
+                            handlers['http'](event)
                     else:
-                        handlers["http"](route)
+                        handlers['http'](event)
+                    cdp.send.side_effect = None
                     # Check the egress contract, not an unguarded browser redirect.
-                    self.assertEqual(0, route.fetch.call_args.kwargs["max_redirects"])
+                    self.assertEqual(0, context.request.fetch.call_args.kwargs['max_redirects'])
                     socket = MagicMock()
                     handlers["socket"](socket)
                     self.assertTrue(socket.close.called)
@@ -946,6 +948,100 @@ class BridgeTests(unittest.TestCase):
                 self.assertNotIn("fixture-password", output.getvalue() + errors.getvalue())
                 self.assertNotIn("fixture-ynab", output.getvalue() + errors.getvalue())
                 self.assertNotIn('private-', output.getvalue() + errors.getvalue())
+
+    @unittest.skipUnless(importlib.util.find_spec('playwright') and importlib.util.find_spec('amazonorders'),
+                         'install the reviewed browser requirements and Chromium')
+    def test_browser_redirects_with_real_chromium_and_offline_responses(self):
+        from playwright.sync_api import APIRequestContext, sync_playwright
+        from requests import Response
+        from urllib.parse import parse_qs, urlsplit
+
+        with sync_playwright() as pw:
+            if not os.path.exists(pw.chromium.executable_path):
+                self.skipTest('install Chromium with playwright install chromium')
+        cases = [(str(status), status, '/hop/0', 1, None) for status in (301, 302, 303, 307, 308)]
+        cases += [(name, 302, location, 1, 'origin') for name, location in (
+            ('external', 'https://collector.invalid/private-token'),
+            ('downgrade', 'http://www.amazon.com/private-token'),
+            ('port', 'https://www.amazon.com:8443/private-token'),
+            ('userinfo', 'https://private-user@www.amazon.com/private-token'))]
+        cases += [('late_external', 302, '/hop/0', 2, 'origin'),
+                  ('ten_hops', 302, '/hop/0', 10, None),
+                  ('eleven_hops', 302, '/hop/0', 11, 'hop_limit'),
+                  ('missing_location', 302, None, 1, 'missing_location')]
+        for name, status, location, hops, stop in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                config_path = os.path.join(directory, 'config.yml')
+                cookie_path = os.path.join(directory, 'cookies.json')
+                with open(config_path, 'w') as config:
+                    json.dump(dict(cookie_jar_path=cookie_path, username='fixture@example.invalid',
+                        password='fixture-password', browser_timeout=5, max_auth_attempts=3), config)
+                with open(cookie_path, 'w') as cookies:
+                    cookies.write('{}')
+                session = bridge.create_session(config_path, interactive=True, browser_login=True)
+                form = next(form for form in session.auth_forms if type(form).__name__ == 'BrowserJSForm')
+                form.amazon_session = session
+                last = Response()
+                last.url = 'https://www.amazon.com/ap/signin'
+                fetched = []
+
+                def fetch(client, url, **kwargs):
+                    self.assertEqual('www.amazon.com', urlsplit(url).hostname)
+                    self.assertEqual(0, kwargs['max_redirects'])
+                    fetched.append((url, kwargs['method'], kwargs['data']))
+                    path = urlsplit(url).path
+                    headers = {'content-type': 'text/html; charset=utf-8'}
+                    code = 200
+                    body = '<span id="nav-link-accountList-nav-line-1">Hello, Fixture</span>'
+                    if path == '/ap/signin':
+                        body = '<form name="signIn" method="post" action="/submit"><input name="email" type="email" value=""><input name="password" type="password" value=""><button type="submit">Sign in</button></form>'
+                    elif path == '/submit':
+                        code = status
+                        if location is not None:
+                            headers['location'] = location
+                        headers['set-cookie'] = 'redirect-fixture=kept; Secure; Path=/; SameSite=Lax'
+                    elif path.startswith('/hop/'):
+                        index = int(path.rsplit('/', 1)[1])
+                        if index + 1 < hops:
+                            code = status
+                            headers['location'] = ('https://collector.invalid/private-token' if name == 'late_external'
+                                else f'/hop/{index + 1}')
+                    else:
+                        self.fail('Unexpected fixture destination')
+                    result = MagicMock(status=code, headers=headers)
+                    result.headers_array = [dict(name=key, value=value) for key, value in headers.items()]
+                    result.body.return_value = body.encode()
+                    return result
+
+                errors = io.StringIO()
+                with patch.object(APIRequestContext, 'fetch', autospec=True, side_effect=fetch), \
+                        patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Unexpected requests handoff')), \
+                        redirect_stderr(errors):
+                    if stop:
+                        with self.assertRaises(Exception):
+                            form.submit(last)
+                    else:
+                        response = form.submit(last)
+                        self.assertEqual(f'https://www.amazon.com/hop/{hops - 1}', response.response.url)
+                        self.assertIn('Hello, Fixture', response.response.text)
+                        self.assertEqual('kept', session.session.cookies.get('redirect-fixture'))
+                # Browser redirects must preserve POST only for 307/308; never
+                # resend credentials to a forbidden destination at any hop.
+                submitted = next(item for item in fetched if urlsplit(item[0]).path == '/submit')
+                self.assertEqual('POST', submitted[1])
+                self.assertEqual(['fixture-password'], parse_qs(submitted[2].decode())['password'])
+                for url, method, body in fetched:
+                    if '/hop/' in url:
+                        self.assertEqual('POST' if status in (307, 308) else 'GET', method)
+                        self.assertEqual(submitted[2] if status in (307, 308) else None, body)
+                diagnostics = [json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{')]
+                self.assertEqual(stop or 'none', diagnostics[-1]['redirect_stop'])
+                expected_redirects = 1 if name == 'late_external' else 10 if name == 'eleven_hops' else 0 if stop else hops
+                self.assertEqual(expected_redirects, diagnostics[-1]['requests']['allowed_redirect'])
+                self.assertNotIn('private-token', errors.getvalue())
+                self.assertNotIn('fixture-password', errors.getvalue())
+                with open(cookie_path) as cookies:
+                    self.assertEqual('{}', cookies.read())
 
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
         for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:

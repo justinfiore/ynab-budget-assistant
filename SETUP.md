@@ -311,16 +311,27 @@ The browser result alone never authorizes saving cookies: a separate requests-ba
 order-history check must succeed. Diagnostics emit browser start, sign-in start,
 and one summary per successful cycle, with destination details (including HTTP
 method, never request bodies) only in the summary or a failure. A failure still
-identifies its exact stage.
-HTTP URLs, nonstandard ports and URL credentials are refused. HTTP
-redirects (even same-origin ones), WebSockets and service workers are blocked.
+identifies its exact stage. Redirect diagnostics include allowed/blocked counts
+and a fixed stop reason, never the redirect URL or credentials.
+HTTP URLs, nonstandard ports and URL credentials are refused. HTTP redirects
+are allowed only when both source and destination use the configured Amazon
+HTTPS origin. Chromium's request interception checks every hop, with a maximum
+of ten redirects and one shared browser-timeout budget per chain. Standard
+301/302/303/307/308 method and body semantics are retained. Cross-origin redirects,
+missing destinations, unsupported redirect statuses, WebSockets and service
+workers are blocked.
 Chromium's direct traffic has a dead-end proxy, non-proxied WebRTC UDP is disabled,
 and the Playwright driver and browser receive only runtime/location environment
 variables. TLS bypasses, driver/browser executable overrides, proxy variables and
-account secrets are not inherited by them. Challenges needing HTTP redirects or
-visual puzzles still fail closed; use email/CSV if necessary.
+account secrets are not inherited by them. Challenges needing cross-origin
+redirects or visual puzzles still fail closed; use email/CSV if necessary.
 No live re-authentication is performed by the tests, and successful recovery is
 not guaranteed for every Amazon challenge.
+
+The bridge tests include an offline Chromium redirect fixture when the reviewed
+browser requirements and Chromium are installed. It substitutes all HTTP responses
+with local fixtures while exercising the real sandboxed browser; it never signs
+in to Amazon. Run it with `.venv-amazon-browser/bin/python -m unittest discover -s scripts -p test_amazon_orders_bridge.py`.
 
 ### 3. Build and Run
 
