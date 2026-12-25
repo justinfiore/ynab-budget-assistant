@@ -951,6 +951,9 @@ class BridgeTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('playwright') and importlib.util.find_spec('amazonorders'),
                          'install the reviewed browser requirements and Chromium')
+    @patch.dict(os.environ, {key: value for key, value in os.environ.items()
+                             if key in {'PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR',
+                                        'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ'}}, clear=True)
     def test_browser_redirects_with_real_chromium_and_offline_responses(self):
         from playwright.sync_api import APIRequestContext, sync_playwright
         from requests import Response
@@ -1029,11 +1032,13 @@ class BridgeTests(unittest.TestCase):
                 # resend credentials to a forbidden destination at any hop.
                 submitted = next(item for item in fetched if urlsplit(item[0]).path == '/submit')
                 self.assertEqual('POST', submitted[1])
-                self.assertEqual(['fixture-password'], parse_qs(submitted[2].decode())['password'])
+                self.assertTrue(parse_qs(submitted[2].decode()).get('password') == ['fixture-password'],
+                                'Browser must submit only the fixture credential')
                 for url, method, body in fetched:
                     if '/hop/' in url:
                         self.assertEqual('POST' if status in (307, 308) else 'GET', method)
-                        self.assertEqual(submitted[2] if status in (307, 308) else None, body)
+                        self.assertTrue(body == (submitted[2] if status in (307, 308) else None),
+                                        'Redirect request body did not match the expected method semantics')
                 diagnostics = [json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{')]
                 self.assertEqual(stop or 'none', diagnostics[-1]['redirect_stop'])
                 expected_redirects = 1 if name == 'late_external' else 10 if name == 'eleven_hops' else 0 if stop else hops
