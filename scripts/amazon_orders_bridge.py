@@ -735,6 +735,55 @@ def browser_auth_forms(config, session_class, origin):
         def submit(self, last_response):
             from playwright.sync_api import sync_playwright
 
+            started = time.monotonic()
+            page = None
+            counts = dict(requests=0, completed=0, blocked_origin=0, blocked_redirect=0,
+                          http_errors=0, fetch_failures=0)
+            last_status = None
+
+            def diagnostic(event, inspect_page=False):
+                # Emit fixed enums, counts and booleans only. Never emit a URL,
+                # exception/console text, HTML, form values or request payloads.
+                location = 'unavailable'
+                state = {}
+                probe = 'not_requested'
+                try:
+                    if page is not None:
+                        path = urlsplit(page.url).path
+                        location = ('signin' if path.startswith('/ap/signin') else
+                                    'acic' if path.startswith('/ax/aaut/verify') else
+                                    'browser_verification' if path.startswith('/nojavascript') else
+                                    'order_history' if path.startswith('/your-orders/orders') else 'other')
+                        if inspect_page:
+                            handle = page.wait_for_function(
+                                "([textPattern, markupPattern]) => ({"
+                                "body_present: !!document.body,"
+                                "body_nonempty: !!(document.body && document.body.innerText.trim()),"
+                                "js_challenge: new RegExp(textPattern, 'i').test(document.body?.innerText || ''),"
+                                "challenge_markup: new RegExp(markupPattern).test(document.documentElement.innerHTML),"
+                                "password_form: !!document.querySelector('input[type=password]'),"
+                                "acic: !!document.querySelector('#aa-challenge-page-captcha-container')})",
+                                arg=[getattr(self, 'regex', config.constants.JS_ROBOT_TEXT_REGEX),
+                                     getattr(self, 'markup_regex', config.constants.AKAMAI_INTERSTITIAL_REGEX)],
+                                timeout=1000)
+                            try:
+                                result = handle.json_value()
+                                if isinstance(result, dict):
+                                    state = {key: result[key] for key in ('body_present', 'body_nonempty',
+                                        'js_challenge', 'challenge_markup', 'password_form', 'acic')
+                                        if type(result.get(key)) is bool}
+                                probe = 'available' if state else 'unavailable'
+                            finally:
+                                handle.dispose()
+                except Exception:
+                    probe = 'unavailable'
+                print(json.dumps(dict(operation='browser_login', event=event,
+                    stage=self.amazon_session.bridge_browser_stage,
+                    challenge='js' if isinstance(self, PlaywrightJSAuthForm) else 'acic',
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    timeout_seconds=config.browser_timeout, location=location,
+                    last_status=last_status, requests=counts, page_probe=probe, page_state=state)), file=sys.stderr)
+
             def allowed(url):
                 target = urlsplit(url)
                 return (target.scheme == "https" and target.hostname == origin.hostname and
@@ -749,13 +798,25 @@ def browser_auth_forms(config, session_class, origin):
                                       "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ"}}
 
             def forward(route):
+                nonlocal last_status
+                counts['requests'] += 1
                 if not allowed(route.request.url):
+                    counts['blocked_origin'] += 1
                     route.abort()
                     return
                 # Chromium does not re-route every HTTP redirect. Never let an
                 # intercepted request follow a redirect outside this guard.
-                response = route.fetch(max_redirects=0, timeout=config.browser_timeout * 1000)
+                try:
+                    response = route.fetch(max_redirects=0, timeout=config.browser_timeout * 1000)
+                except Exception:
+                    counts['fetch_failures'] += 1
+                    raise
+                counts['completed'] += 1
+                last_status = response.status
+                if response.status >= 400:
+                    counts['http_errors'] += 1
                 if 300 <= response.status < 400:
+                    counts['blocked_redirect'] += 1
                     route.abort()
                 else:
                     route.fulfill(response=response)
@@ -768,13 +829,14 @@ def browser_auth_forms(config, session_class, origin):
                 os.environ.update(environment)
                 self.amazon_session.bridge_browser_stage = 'browser_start'
                 print('Amazon headless challenge browser starting; no visible browser window will open.', file=sys.stderr)
+                diagnostic('start')
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(
                         headless=True, chromium_sandbox=True, env=environment,
                         args=["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>",
                               "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic"])
                     try:
-                        self.amazon_session.bridge_browser_stage = 'browser_challenge'
+                        self.amazon_session.bridge_browser_stage = 'browser_context'
                         # Chromium's own traffic has a dead-end proxy; only the
                         # guarded driver fetches above can reach HTTPS origins.
                         context = browser.new_context(service_workers="block", accept_downloads=False)
@@ -784,19 +846,35 @@ def browser_auth_forms(config, session_class, origin):
                         context.route_web_socket("**/*", lambda socket: socket.close())
                         self._inject_cookies(context, last_response.url)
                         page = context.new_page()
+                        self.amazon_session.bridge_browser_stage = 'browser_navigation'
+                        diagnostic('start')
                         page.goto(last_response.url)
+                        diagnostic('complete', inspect_page=True)
+                        self.amazon_session.bridge_browser_stage = 'browser_challenge_content'
+                        diagnostic('start')
                         self._on_challenge_page(page, context, None)
+                        diagnostic('complete')
+                        self.amazon_session.bridge_browser_stage = 'browser_challenge_url'
+                        diagnostic('start')
                         page.wait_for_url(lambda url: not self._is_challenge_url(url, last_response.url))
+                        diagnostic('complete', inspect_page=True)
+                        self.amazon_session.bridge_browser_stage = 'browser_cookie_transfer'
                         final_url = page.url
                         if not allowed(final_url):
                             raise ValueError("Refused a browser redirect outside the configured Amazon HTTPS origin")
                         self._harvest_cookies(context)
+                    except Exception:
+                        diagnostic('failed', inspect_page=True)
+                        raise
                     finally:
                         browser.close()
             finally:
                 os.environ.clear()
                 os.environ.update(previous_environment)
+            self.amazon_session.bridge_browser_stage = 'browser_requests_resume'
+            diagnostic('start')
             response = self.amazon_session.get(final_url, persist_cookies=True)
+            diagnostic('complete')
             self.amazon_session.bridge_browser_stage = None
             self.clear_form()
             return response

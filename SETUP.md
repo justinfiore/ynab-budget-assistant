@@ -262,6 +262,13 @@ Exit 3 means recognized authentication/challenge requirements remain; exit 1 mea
 the operation failed or verification was inconclusive. No exception text, response
 HTML, credentials, cookie values, or token-bearing URLs are included in these diagnostics.
 
+Browser login also emits bounded JSON progress records distinguishing navigation,
+challenge-content waiting, challenge-URL waiting, cookie transfer failures, and the
+return to requests. Records include elapsed time, request/error/block counts, the
+last HTTP status, and boolean page indicators. Page probes have a one-second timeout
+and are best-effort; a failed probe does not change the login result. No screenshots,
+page text, console messages, or network payloads are captured.
+
 For ACIC or JavaScript challenges that need browser execution, use a separate
 clean environment and the explicitly invoked `--browser-login` mode:
 

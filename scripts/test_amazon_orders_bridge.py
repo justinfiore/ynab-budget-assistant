@@ -696,6 +696,11 @@ class BridgeTests(unittest.TestCase):
         cases = [("ACIC", [], None, 3), ("JS", ["--login"], None, 3),
                  ("ACIC", ["--browser-login"], None, 0), ("JS", ["--browser-login"], None, 0),
                  ("JS", ["--browser-login"], "sandbox", 1),
+                 ("JS", ["--browser-login"], "navigation_timeout", 1),
+                 ("JS", ["--browser-login"], "content_timeout", 1),
+                 ("JS", ["--browser-login"], "url_timeout", 1),
+                 ("JS", ["--browser-login"], "fetch_timeout", 1),
+                 ("JS", ["--browser-login"], "probe_timeout", 0),
                  ("ACIC", ["--browser-login"], "https://collector.invalid/steal", 1),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 1),
                  ("ACIC", ["--browser-login"], "http://www.amazon.com/steal", 1),
@@ -730,7 +735,7 @@ class BridgeTests(unittest.TestCase):
                 context, page, browser = MagicMock(), MagicMock(), MagicMock()
                 browser.new_context.return_value = context
                 context.new_page.return_value = page
-                page.url = "https://www.amazon.com/refreshed"
+                page.url = "https://www.amazon.com/refreshed?private-url-token"
                 context.cookies.return_value = [{"name": "fixture-session", "value": "refreshed",
                                                 "domain": "www.amazon.com", "path": "/", "secure": True}]
                 handlers = {}
@@ -739,8 +744,10 @@ class BridgeTests(unittest.TestCase):
 
                 def navigate(url):
                     route = MagicMock()
-                    route.request.url = url if blocked in (None, "redirect") else blocked
+                    route.request.url = url if blocked in (None, "redirect") or blocked.endswith('_timeout') else blocked
                     route.fetch.return_value.status = 302 if blocked == "redirect" else 200
+                    if blocked == 'fetch_timeout':
+                        route.fetch.side_effect = TimeoutError('private-fetch-details')
                     route.abort.side_effect = ValueError("Fixture blocked request")
                     handlers["http"](route)
                     # Check the egress contract, not an unguarded browser redirect.
@@ -748,9 +755,29 @@ class BridgeTests(unittest.TestCase):
                     socket = MagicMock()
                     handlers["socket"](socket)
                     self.assertTrue(socket.close.called)
+                    if blocked == 'navigation_timeout':
+                        raise TimeoutError('private-navigation-details')
+
+                def wait_for_content(script, **kwargs):
+                    if kwargs.get('timeout') == 1000:
+                        if blocked == 'probe_timeout':
+                            raise TimeoutError('private-probe-details')
+                        handle = MagicMock()
+                        handle.json_value.return_value = dict(body_present=True, body_nonempty=True,
+                            js_challenge=blocked == 'content_timeout', challenge_markup=False,
+                            password_form='private-form-value', acic=False, unexpected='private-extra-field')
+                        return handle
+                    if blocked == 'content_timeout':
+                        raise TimeoutError('private-content-details')
+
+                def wait_for_url(predicate):
+                    if blocked == 'url_timeout':
+                        raise TimeoutError('private-url-details')
+                    self.assertTrue(predicate(page.url))
 
                 page.goto.side_effect = navigate
-                page.wait_for_url.side_effect = lambda predicate: self.assertTrue(predicate(page.url))
+                page.wait_for_function.side_effect = wait_for_content
+                page.wait_for_url.side_effect = wait_for_url
                 engine = MagicMock()
                 engine.__enter__.return_value.chromium.launch.return_value = browser
                 if blocked == 'sandbox':
@@ -781,6 +808,25 @@ class BridgeTests(unittest.TestCase):
                     code = bridge.main(["--config-path", config_path, *arguments])
                     self.assertEqual(expected, code, errors.getvalue())
                     self.assertEqual(env, dict(os.environ))
+                    diagnostics = [json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{')]
+                    browser_diagnostics = [entry for entry in diagnostics if entry.get('operation') == 'browser_login']
+                    self.assertLessEqual(len(browser_diagnostics), 10)
+                    if blocked in ('navigation_timeout', 'content_timeout', 'url_timeout', 'fetch_timeout'):
+                        failure = next(entry for entry in browser_diagnostics if entry['event'] == 'failed')
+                        expected_stage = {'navigation_timeout': 'browser_navigation', 'fetch_timeout': 'browser_navigation',
+                                          'content_timeout': 'browser_challenge_content', 'url_timeout': 'browser_challenge_url'}[blocked]
+                        self.assertEqual(expected_stage, failure['stage'])
+                        self.assertEqual(expected_stage, diagnostics[-1]['stage'])
+                        self.assertEqual('TimeoutError', diagnostics[-1]['error_kind'])
+                        self.assertEqual(blocked == 'content_timeout', failure['page_state']['js_challenge'])
+                        self.assertEqual(1 if blocked == 'fetch_timeout' else 0, failure['requests']['fetch_failures'])
+                    if blocked == 'redirect':
+                        self.assertEqual(1, browser_diagnostics[-1]['requests']['blocked_redirect'])
+                        self.assertEqual(302, browser_diagnostics[-1]['last_status'])
+                    if blocked and blocked.startswith('http'):
+                        self.assertEqual(1, browser_diagnostics[-1]['requests']['blocked_origin'])
+                    if blocked == 'probe_timeout':
+                        self.assertTrue(any(entry['page_probe'] == 'unavailable' for entry in browser_diagnostics))
                     if code == 0:
                         self.assertIn("Amazon order-history session verified and saved", output.getvalue())
                         self.assertTrue(os.path.exists(cookie_path))
@@ -811,6 +857,7 @@ class BridgeTests(unittest.TestCase):
                         api.sync_playwright.assert_not_called()
                 self.assertNotIn("fixture-password", output.getvalue() + errors.getvalue())
                 self.assertNotIn("fixture-ynab", output.getvalue() + errors.getvalue())
+                self.assertNotIn('private-', output.getvalue() + errors.getvalue())
 
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
         for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:
