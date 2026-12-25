@@ -817,13 +817,15 @@ def browser_auth_forms(config, session_class, origin):
                 # Challenge resources may live on other HTTPS hosts. Initial and
                 # final URLs, and all requests-based credentials, remain Amazon-only.
                 permitted = allowed(route.request.url, same_origin=(self._credentials_entered or
-                    route.request.is_navigation_request() or route.request.method not in ('GET', 'HEAD')))
+                    route.request.is_navigation_request()))
                 target = urlsplit(route.request.url)
                 if permitted and target.hostname != origin.hostname:
                     counts['allowed_cross_origin'] += 1
                 if not permitted or target.hostname != origin.hostname:
                     resource = route.request.resource_type
                     destination = dict(allowed=permitted,
+                        method=route.request.method if route.request.method in
+                            ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS') else 'other',
                         scheme=target.scheme if target.scheme in ('http', 'https') else 'other',
                         hostname=target.hostname,
                         port=target.port if target.port is not None else {'http': 80, 'https': 443}.get(target.scheme),

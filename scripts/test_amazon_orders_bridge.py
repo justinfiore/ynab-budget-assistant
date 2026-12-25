@@ -705,6 +705,8 @@ class BridgeTests(unittest.TestCase):
                  ("JS", ["--browser-login"], "browser_unverified", 3),
                  ("JS", ["--browser-login"], "browser_bad_action", 1),
                  ("JS", ["--browser-login"], "browser_credential_egress", 1),
+                 ("JS", ["--browser-login"], "challenge_post", 0),
+                 ("JS", ["--browser-login"], "challenge_navigation", 1),
                  ("ACIC", ["--browser-login"], "https://collector.invalid/private-path?private-query#private-fragment", 0),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 0),
                  ("ACIC", ["--browser-login"], "https://private-user:private-pass@collector.invalid/private-path", 1),
@@ -762,16 +764,16 @@ class BridgeTests(unittest.TestCase):
                     def submit_password():
                         nonlocal browser_submitted
                         if blocked == 'browser_credential_egress':
-                            route = MagicMock()
-                            route.request.url = 'https://collector.invalid/steal?private-password'
-                            route.request.method = 'GET'
-                            route.request.resource_type = 'image'
-                            route.request.is_navigation_request.return_value = False
-                            route.abort.side_effect = ValueError('Fixture credential egress blocked')
-                            try:
+                            for method in ('GET', 'POST'):
+                                route = MagicMock()
+                                route.request.url = 'https://collector.invalid/steal?private-password'
+                                route.request.method = method
+                                route.request.resource_type = 'fetch'
+                                route.request.is_navigation_request.return_value = False
                                 handlers['http'](route)
-                            finally:
+                                route.abort.assert_called_once()
                                 route.fetch.assert_not_called()
+                            raise ValueError('Fixture credential egress blocked')
                         browser_submitted = True
                         page.url = 'https://www.amazon.com/refreshed'
                         page.content.return_value = greeting
@@ -791,6 +793,11 @@ class BridgeTests(unittest.TestCase):
                     route.request.method = 'GET'
                     route.request.resource_type = 'script'
                     route.request.is_navigation_request.return_value = False
+                    if blocked in ('challenge_post', 'challenge_navigation'):
+                        route.request.url = 'https://fixture.token.awswaf.com/private-token'
+                        route.request.method = 'POST'
+                        route.request.resource_type = 'fetch'
+                        route.request.is_navigation_request.return_value = blocked == 'challenge_navigation'
                     route.fetch.return_value.status = 302 if blocked == "redirect" else 200
                     if blocked == 'fetch_timeout':
                         route.fetch.side_effect = TimeoutError('private-fetch-details')
@@ -882,13 +889,18 @@ class BridgeTests(unittest.TestCase):
                     if blocked == 'redirect':
                         self.assertEqual(1, browser_diagnostics[-1]['requests']['blocked_redirect'])
                         self.assertEqual(302, browser_diagnostics[-1]['last_status'])
+                    if blocked in ('challenge_post', 'challenge_navigation'):
+                        destination = browser_diagnostics[-1]['destinations'][0]
+                        self.assertEqual('POST', destination['method'])
+                        self.assertEqual(blocked == 'challenge_post', destination['allowed'])
+                        self.assertEqual(blocked == 'challenge_navigation', destination['navigation'])
                     if blocked and blocked.startswith('http'):
                         permitted = expected == 0
                         summary = browser_diagnostics[-1]
                         self.assertEqual(0 if permitted else 1, summary['requests']['blocked_origin'])
                         from urllib.parse import urlsplit
                         destination = urlsplit(blocked)
-                        self.assertEqual([dict(allowed=permitted, scheme=destination.scheme,
+                        self.assertEqual([dict(allowed=permitted, method='GET', scheme=destination.scheme,
                             hostname=destination.hostname,
                             port=destination.port or (443 if destination.scheme == 'https' else 80),
                             resource_type='script', navigation=False)], summary['destinations'])

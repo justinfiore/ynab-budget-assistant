@@ -300,7 +300,8 @@ a compatible environment; there is no `--no-sandbox` fallback.
 
 Browser challenge requests may use other HTTPS hostnames on port 443. This allows
 external scripts and challenge resources; it does not restrict them to Amazon-owned
-domains. Cross-host requests are limited to GET/HEAD resources, never navigation.
+domains. Before credentials are filled, cross-host resource requests may include
+POSTs needed by challenge token services; cross-host navigation remains blocked.
 After a JavaScript challenge, sign-in continues inside Chromium rather than
 refetching the password page through requests. The page and form action must use
 the configured Amazon HTTPS origin before credentials are filled; once filling
@@ -308,8 +309,9 @@ begins, all cross-host traffic is blocked for that browser context. Initial and
 final URLs and requests-based credential submissions also remain origin-restricted.
 The browser result alone never authorizes saving cookies: a separate requests-based
 order-history check must succeed. Diagnostics emit browser start, sign-in start,
-and one summary per successful cycle, with destination details only in the summary
-or a failure. A failure still identifies its exact stage.
+and one summary per successful cycle, with destination details (including HTTP
+method, never request bodies) only in the summary or a failure. A failure still
+identifies its exact stage.
 HTTP URLs, nonstandard ports and URL credentials are refused. HTTP
 redirects (even same-origin ones), WebSockets and service workers are blocked.
 Chromium's direct traffic has a dead-end proxy, non-proxied WebRTC UDP is disabled,
