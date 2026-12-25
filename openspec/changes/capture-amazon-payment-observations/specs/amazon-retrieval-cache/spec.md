@@ -29,6 +29,10 @@ Qualified live facts SHALL retain precedence within source-date retention and co
 - **WHEN** successive captures overlap, contain indistinguishable occurrences or contradict an authoritative cached fact
 - **THEN** replay preserves multiplicity/uncertainty without minting charges, and affected coverage or associations cannot remain trusted by ignoring the contradiction
 
+#### Scenario: Healthy first-page events are cached
+- **WHEN** an intentional first-page capture emits qualified matching events
+- **THEN** the existing event cache retains them with the same source-date expiry and conflict rules as history-mode events, without creating or refreshing complete-ledger markers
+
 ## ADDED Requirements
 
 ### Requirement: Observation retention remains scoped and bounded

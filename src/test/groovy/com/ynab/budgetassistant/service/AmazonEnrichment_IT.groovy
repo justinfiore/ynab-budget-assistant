@@ -105,6 +105,59 @@ class AmazonEnrichment_IT extends Specification {
         }
     }
 
+    def 'qualified first-page events match through decoder service and cache without ledger completeness'() {
+        given:
+        config.amazonOrderFetcher = 'python'
+        config.amazonPaymentCaptureMode = 'first_page'
+        config.amazonTransactionEvidenceEnabled = true
+        config.amazonEnrichment = 'memo_only'
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-20T12:00:00Z'), java.time.ZoneOffset.UTC)
+        Map event = AmazonFixture.event()
+        Map row = BridgeFixture.observation(order_ids:[AmazonFixture.ID], date:event.date,
+            signed_cents:event.signed_cents, status:status)
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success',payments:'partial'], payment_observations:[row])
+        root.payment_capture += [mode:'first_page',health:'loaded',coverage:'partial',page_count:1,validated_rows:1,
+            stop_reason:'intentional_first_page',observed_start:row.date,observed_end:row.date]
+        root.orders = [[order_number:AmazonFixture.ID,order_placed_date:event.date,grand_total:65,
+            items:[[title:'Synthetic purchase',price:65,quantity:1]],
+            financial_evidence:[purchase_eligible:true,payments_complete:false],payment_events:[event]]]
+        def runner = Stub(ProcessRunner) {
+            run(_, _, _) >> new ProcessResult(ProcessResult.Status.SUCCESS,0,json.writeValueAsString(root),'')
+        }
+        def service = new AmazonService(config, new PythonAmazonOrderFetcher(config,runner), new AmazonLoadCooldown(config,clock),clock)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+
+        when:
+        def orders = service.getOrders()
+        if (replay) {
+            def unavailable = Stub(PythonAmazonOrderFetcher) {
+                fetchOutcomes() >> new AmazonRetrievalResult('failed','failed',[])
+            }
+            orders = new AmazonService(config,unavailable,new AmazonLoadCooldown(config,clock),clock).getOrders()
+        }
+        def result = new AmazonEnrichment(config).process([transaction('tx')],orders,ynab,false)
+
+        then:
+        orders.collectMany { it.paymentEvents }.size() == (status == 'settled' ? 1 : 0)
+        !orders.any { it.financialEvidence.payments_complete == true || it.cachePaymentCoverage == true }
+        result.updated == (status == 'settled' ? 1 : 0)
+        writes.size() == (status == 'settled' ? 1 : 0)
+        if (status == 'settled') {
+            assert writes[0].keySet() == ['memo'] as Set
+            assert writes[0].memo.endsWith(AmazonFixture.URL)
+            assert diagnostics.list*.formattedMessage.any { it.contains('basis=payment') }
+            Map cached = json.readValue(new File(config.amazonJournalFile + '.payments-cache.json'),Map)
+            assert cached.records.values().any { it.payload.kind == 'payment' }
+            assert !cached.records.values().any { it.payload.kind == 'ledger' }
+        }
+
+        where:
+        status    | replay
+        'settled' | false
+        'settled' | true
+        'pending' | false
+    }
+
     def 'delayed bank arrival uses cached evidence during cooldown in #mode mode with dry run #dry'() {
         given:
         def start = java.time.Instant.parse('2026-11-20T12:00:00Z')

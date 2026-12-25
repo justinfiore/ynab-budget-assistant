@@ -13,6 +13,10 @@ The importer SHALL qualify orders and payments independently as success, failure
 - **WHEN** a v3 retrieval handles a continuation or order-ledger failure after validating global rows
 - **THEN** it may retain those rows as observations with partial coverage and terminal failure, without emitting authoritative payment success or suppressing load-failure backoff
 
+#### Scenario: Intentional first-page capture is healthy
+- **WHEN** first-page mode returns a loaded validated page and stops intentionally
+- **THEN** qualified events use the history-mode order payment-event structure and enter matching, while the outcome remains partial, order-ledger completeness remains false, and observations still constrain conflicting matches
+
 #### Scenario: Process output cannot be trusted
 - **WHEN** the process is killed, exceeds hard timeout/output bounds, emits malformed/truncated/unsupported output or exits with an unrecognized error
 - **THEN** no live part or observation is inferred from partial stdout and only independently safe cached evidence is considered

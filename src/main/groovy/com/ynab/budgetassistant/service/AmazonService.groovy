@@ -96,7 +96,7 @@ class AmazonService {
                 recordLoadResult(orderFetcher, result)
                 stopFetching = orderFetcher.transactionLoadFailure
                 ordersSucceeded = result.ordersStatus == 'success'
-                paymentsSucceeded = result.paymentsStatus == 'success'
+                paymentsSucceeded = result.paymentsUsable
                 observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
                 if (ordersSucceeded) {
@@ -127,7 +127,7 @@ class AmazonService {
                 cancelledOrders.putAll(result.cancellations)
                 recordLoadResult(evidenceFetcher, result)
                 stopFetching = evidenceFetcher.transactionLoadFailure
-                paymentsSucceeded = result.paymentsStatus == 'success'
+                paymentsSucceeded = result.paymentsUsable
                 observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
             } catch (Exception ignored) { logger.warn('Supplemental Amazon payment evidence unavailable; category writes require independent association') }

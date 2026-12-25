@@ -52,8 +52,8 @@ policy, `Approved` qualifies for the existing internal `settled` eligibility
 label; this is not a claim about bank settlement. `Pending` rows remain diagnostic
 observations and never become matching payment events. Their presence alone does
 not invalidate an otherwise qualified page. Unknown or conflicting statuses and
-conflicting card digits remain unqualified. First-page observations still cannot
-authorize financial writes, even when all rows parse. The composite `transactionKey`
+conflicting card digits remain unqualified. Healthy first-page captures also emit
+qualified matching events, without claiming complete history. The composite `transactionKey`
 is not treated as a proven unique payment identifier.
 Payment observations accept both numeric and `Dxx-xxxxxxx-xxxxxxx` order references.
 This does not add digital-order purchase-detail retrieval.
@@ -205,6 +205,14 @@ Observations cannot create memo associations, clear categories, allocate refunds
 create splits, including through the order-backed path. They can corroborate an
 independently qualified match or veto conflicting writes and ledger coverage. Existing
 complete-history and guarded order-only matching still require their own evidence.
+Healthy intentional first-page captures emit qualified Approved rows in the same
+`orders[].payment_events` structure as history mode. These events can enter matching
+and the existing payment cache, while the payment outcome stays `partial` and
+`payments_complete` and `order_ledgers_complete` remain false. Each qualified event
+must agree with an unambiguous non-pending observation. Duplicates and failed captures
+cannot gain matching authority. Purchase scope, account/amount/date matching,
+allocation, conflict, ownership and fresh-parent guards still apply. First-page
+events never create a complete-ledger cache marker or infer absence of older payments.
 Private dry-run previews include observation facts; production diagnostics contain
 only stages, method/status/layout, page and row counts, health, coverage and reason codes.
 They also report the failed parser operation, allowlisted exception type, URL location

@@ -33,7 +33,7 @@ retailers:
     #   enabled: false  # Default true ONLY in Python mode; explicit true elsewhere requires Python settings
     #   capture_mode: "history"  # history (default) or first_page; same requests fetcher, no alternate method
     # first_page skips payment continuation, order ledgers and payment-only detail backfill.
-    # Observations can preview/veto but cannot authorize writes or clear expired cooldown.
+    # Healthy first_page emits matching events without claiming complete history or clearing expired cooldown.
     cache:
       enabled: true  # Disable to dispose of the three disposable retrieval caches on the next non-dry run
       retention_days: 10  # Positive whole days from the original order or completed payment date

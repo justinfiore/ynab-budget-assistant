@@ -1763,6 +1763,27 @@ class BridgeTests(unittest.TestCase):
             check_response=lambda *a, **kw: None), calls
 
     @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_first_page_returns_same_matching_events_without_claiming_history_coverage(self):
+        number = '113-8849250-2919462'
+        events = {}
+        for mode in ('first_page', 'history'):
+            session, calls = self.payment_session([self.payment_page([self.payment_row()]),
+                                                 self.payment_page([self.payment_row()])])
+            code, output, _, _ = self.run_bridge(
+                {dt.date.today().year: [Order(number, dt.date.today(), 17.29)]},
+                arguments=['--transaction-evidence', '--capture-mode', mode], payment_session=session)
+            root = json.loads(output)
+            self.assertEqual(0, code)
+            self.assertEqual(1 if mode == 'first_page' else 2, len(calls))
+            events[mode] = root['orders'][0]['payment_events']
+            self.assertEqual(1, len(events[mode]))
+            self.assertTrue(events[mode][0]['complete'])
+            self.assertFalse(events[mode][0].get('competition_only', False))
+            self.assertEqual(mode == 'history', root['orders'][0]['financial_evidence']['payments_complete'])
+            self.assertEqual(mode == 'history', root['payment_capture']['order_ledgers_complete'])
+        self.assertEqual(events['history'], events['first_page'])
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
     def test_v3_first_page_is_bounded_even_with_refunds_and_explicit_empty_continuation(self):
         for rows, more in [([self.payment_row(), self.payment_row(formattedAmount='$3.41')], True), ([], True), ([], False)]:
             with self.subTest(rows=len(rows), more=more):
@@ -1778,6 +1799,11 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual('partial' if more else 'exhausted', root['payment_capture']['coverage'])
                 self.assertFalse(root['payment_capture']['order_ledgers_complete'])
                 self.assertEqual([-1729,341] if rows else [], [r['signed_cents'] for r in root['payment_observations']])
+                events = [event for order in root['orders'] for event in order.get('payment_events', [])]
+                self.assertEqual([-1729,341] if rows else [], [e['signed_cents'] for e in events])
+                if rows:
+                    self.assertTrue(events[0]['competition_only'])  # No purchase facts were fetched.
+                    self.assertTrue(events[1]['complete'])
                 for secret in ('private-cursor','secret-token','113-8849250-2919462','1234'):
                     self.assertNotIn(secret, diagnostics)
 

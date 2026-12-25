@@ -55,16 +55,20 @@ The collector SHALL report requested scope, observed date bounds, page count, te
 - **WHEN** a response is either a recognized authenticated empty terminal history or unrecognized HTML with no rows
 - **THEN** only the former qualifies as successful empty history, and the latter cannot clear health failure or prove no activity
 
-### Requirement: Partial observations do not grant write authority
-Partial observations SHALL remain distinct from authoritative payment events and complete-ledger markers. They MAY support read-only previews, corroborate independently established associations and veto conflicting writes. They SHALL NOT alone create automatic associations, clear categories, allocate refunds or create splits. Existing complete-payment and guarded order-only authority SHALL remain independent, with observed conflicts considered and absence never treated as proof.
+### Requirement: Qualified first-page events preserve coverage limits
+Partial observations SHALL remain distinct from qualified payment events and complete-ledger markers. A healthy intentional first-page capture SHALL emit qualified Approved rows in the same payment-event structure as history mode and make them available to matching and event caching. Its outcome SHALL remain partial and it SHALL NOT claim complete order ledgers. Pending, ambiguous and failed-capture observations SHALL NOT establish matching authority. Existing matching, purchase-scope, allocation, ownership and conflict guards SHALL remain, with absence never treated as proof.
 
-#### Scenario: A first page has one plausible charge
-- **WHEN** a partial capture contains a charge matching a bank amount/date but lacks independent qualification
-- **THEN** it can appear in a read-only candidate preview but does not authorize a new memo association, category change or split
+#### Scenario: A healthy first page has a qualified charge
+- **WHEN** an intentional first-page capture contains an unambiguous Approved charge with valid amount, currency, date, card and order reference
+- **THEN** it enters the same matching-event path as history mode, without continuation requests or a complete-ledger claim
 
-#### Scenario: Order-backed allocation could bypass completeness
-- **WHEN** a partial observation would otherwise satisfy order-backed allocation fields
-- **THEN** it is not promoted into the authoritative event path merely because `payments_complete` is false or order facts exist
+#### Scenario: A first-page event lacks allocation evidence
+- **WHEN** a qualified first-page event matches a bank transaction but required order or refund accounting facts are missing
+- **THEN** existing allocation guards prevent unsupported categorization or splits even though the event can establish an association
+
+#### Scenario: A first-page event is pending or uncorroborated
+- **WHEN** an event claims qualification without an agreeing unambiguous non-pending observation
+- **THEN** the caller rejects the envelope rather than trusting the claimed event
 
 #### Scenario: An independently qualified order-only match exists
 - **WHEN** current guarded order-only evidence qualifies and partial observations provide no unresolved contradiction

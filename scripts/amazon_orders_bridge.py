@@ -1299,19 +1299,16 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                 raise CaptureStopped(capture.data['stop_reason']) from error
             if capture.data['mode'] == 'first_page':
                 outcomes['payments'] = 'partial'
-                for order in history:
-                    order.bridge_purchase_eligible = value(order, 'order_number') in seen
-                return history
             by_id = {value(order, "order_number"): order for order in history}
             for event in recent:
                 number = event["order_id"]
-                if number not in by_id and re.fullmatch(r"\d{3}-\d{7}-\d{7}", str(number)):
+                if number not in by_id and re.fullmatch(r"(?:[0-9]{3}|D[0-9]{2})-[0-9]{7}-[0-9]{7}", str(number)):
                     if len(by_id) >= 200:
                         raise RetrievalLimitExceeded("Order detail bound")
                     # Recent charges outside purchase lookback still compete, but do
                     # not trigger purchase-detail backfill or authorize historical writes.
                     by_id[number] = {"order_number": number}
-                    if any(e["order_id"] == number and (e["signed_cents"] or 0) > 0 and
+                    if capture.data['mode'] == 'history' and re.fullmatch(r"\d{3}-\d{7}-\d{7}", str(number)) and any(e["order_id"] == number and (e["signed_cents"] or 0) > 0 and
                            date_value(e["date"]) >= cutoff for e in recent):
                         if detail_attempts >= 200:
                             raise RetrievalLimitExceeded("Order detail bound")
@@ -1327,7 +1324,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                 observed = [e for e in recent if e["order_id"] == number]
                 charges = []
                 complete = False
-                if number in seen:
+                if number in seen and capture.data['mode'] == 'history':
                     try:
                         capture.auth_stage = 'order_payment_ledger'
                         ledger = payment_history(session, look_back_days, number)
@@ -1384,7 +1381,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     order.bridge_payment_events = combined
                     order.bridge_payments_complete = complete
             history = list(by_id.values())
-            capture.data['order_ledgers_complete'] = all(value(o, 'bridge_payments_complete') is True for o in history if value(o, 'order_number') in seen)
+            capture.data['order_ledgers_complete'] = capture.data['mode'] == 'history' and all(value(o, 'bridge_payments_complete') is True for o in history if value(o, 'order_number') in seen)
         for order in history:
             eligible = value(order, "order_number") in seen
             if isinstance(order, dict):
@@ -1434,13 +1431,14 @@ def preflight(config_path):
     print(json.dumps({"schema_version": SCHEMA_VERSION, "package_version": getattr(module, "__version__", "unknown"), "config_path": config_path}))
 
 
-def history_records(history, look_back_days, outcomes=None):
+def history_records(history, look_back_days, outcomes, capture):
     cutoff = dt.date.today() - dt.timedelta(days=look_back_days)
     unique = {}
     for order in history:
         record = serialize(order)
-        if outcomes is not None and outcomes['payments'] != 'success':
-            record['payment_events'] = []
+        if outcomes['payments'] != 'success':
+            if not (outcomes['payments'] == 'partial' and capture.data['mode'] == 'first_page' and capture.data['health'] == 'loaded'):
+                record['payment_events'] = []
             record['financial_evidence']['payments_complete'] = False
         order_date = date_value(record["order_placed_date"])
         if record["payment_events"] and record["order_number"]:
@@ -1518,7 +1516,7 @@ def main(argv=None):
         if args.raw_payment_cache and args.transaction_evidence:
             capture.raw_cache_settings = (args.raw_payment_cache, args.cache_retention_days)
         history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations, capture)
-        envelope = {'schema_version': SCHEMA_VERSION, 'orders': history_records(history, args.look_back_days, outcomes),
+        envelope = {'schema_version': SCHEMA_VERSION, 'orders': history_records(history, args.look_back_days, outcomes, capture),
                     'outcomes': outcomes, 'payment_capture': capture.data, 'payment_observations': capture.rows(),
                     'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]}
         print(json.dumps(envelope, default=str, separators=(",", ":")))
@@ -1545,7 +1543,7 @@ def main(argv=None):
             try:
                 print(json.dumps({'schema_version': SCHEMA_VERSION, 'outcomes': outcomes,
                                   'payment_capture': capture.data, 'payment_observations': capture.rows(),
-                                  'orders': history_records(error.orders, args.look_back_days, outcomes),
+                                  'orders': history_records(error.orders, args.look_back_days, outcomes, capture),
                                   'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]},
                                  default=str, separators=(',', ':')))
             except Exception:

@@ -15,14 +15,15 @@ Justin authorized implementation on a branch, pushing commits, coordinated Nextc
 - [x] 2.3 Preserve existing JSON/form continuation and bounds. Cover explicit empty versus unknown HTML, alert text beside valid JSON, repeated/missing cursors, overlapping/reordered pages, inclusive cutoff and page/time budgets. Do not infer exhaustion from a cap or single old row.
 - [x] 2.4 Cover asymmetric charge/refund values, pending/settled changes, all multi-order references, missing currency/date/identity, two equal refunds and malformed rows among valid ones. Preserve uncertainty instead of defaulting values or silently claiming complete coverage.
 
-## 3. Retain safely without granting financial authority
+## 3. Retain safely and qualify matching authority
 
 - [x] 3.1 Extend the versioned payment cache with bounded account-scoped observation groups, provenance, multiplicity and overlap/conflict uncertainty. Preserve source-date expiry, atomic locking, cache disable/disposal and dry-run immutability. No third journal or unbounded hourly snapshots.
 - [x] 3.2 Test overlapping snapshots/restarts, indistinguishable equal occurrences, card/status conflicts, incompatible account scope, absent unexpired rows and exactly-at-retention expiry. Reobservation must not renew source dates or original order facts.
 - [x] 3.3 Keep observation groups separate from authoritative events and ledger markers. Contradictions invalidate affected authority; corroborating copies do not manufacture duplicates; uncertain overlap stays ambiguous after serialization.
-- [x] 3.4 Add read-only previews and conservative conflict rejection at the enrichment boundary. Prove partial-only rows cannot create memo associations, clear categories, allocate refunds, create splits or enter the order-backed bypass. Separately prove complete-history and guarded order-only scenarios still work.
+- [x] 3.4 Add read-only previews and conservative conflict rejection at the enrichment boundary. Unqualified observations cannot authorize writes; healthy intentional first-page events use the separately approved matching path in task 3.7. Complete-history and guarded order-only scenarios remain covered.
 - [ ] 3.5 Implement the healthy-first-page expired-cooldown recovery rule only if explicitly approved. Test later failure overriding earlier rows, generic/auth/schema failures not clearing cooldown, cache/order-only success not implying recovery and active cooldown making zero live requests.
 - [x] 3.6 Test unsupported prior/new cache versions failing closed without unsafe overwrite. Document any operator-approved disposable payment-cache rebuild/migration for deployment; do not add old-reader support or modify journals/credentials solely for compatibility.
+- [x] 3.7 Implement Justin's December 25 approval for first-page matching: emit the history-mode event structure, retain partial coverage and false ledger completeness, cache qualified events, and test decoder-to-service-to-cache-to-matcher behavior with pending-event rejection. Preserve cooldown recovery policy and all downstream accounting/ownership guards.
 
 Task 3.5 remains unimplemented pending explicit approval. Its safety controls are tested: first-page selection makes zero calls during active cooldown; healthy partial capture, schema/transport/auth failures and cache replay do not clear expired state; a named later load failure extends it. No disposable cache removal or migration is approved or performed by this implementation.
 

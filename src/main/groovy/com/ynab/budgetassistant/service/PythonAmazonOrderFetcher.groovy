@@ -135,6 +135,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             }
             validateCapture(capture, observations, paymentsStatus, loadFailure)
             observations = AmazonPaymentObservations.merge([], observations)
+            boolean firstPageEvents = paymentsStatus == 'partial' && capture.mode == 'first_page' && capture.health == 'loaded'
             Map<String, String> cancellations = [:]
             for (def node : root.path('cancellations')) {
                 if (!node.isObject() || node.size() != 2 || !node.path('order_number').isTextual() ||
@@ -150,8 +151,14 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                 if (!node.isObject()) return failed
                 PythonBridgeOrder record = objectMapper.treeToValue(node, PythonBridgeOrder)
                 AmazonOrder order = record == null ? null : mapOrder(record, orders.size())
-                if ((paymentsStatus != 'success' && (record.paymentEvents || record.financialEvidence?.payments_complete == true)) ||
+                if ((paymentsStatus != 'success' && !firstPageEvents && record.paymentEvents) ||
+                    (paymentsStatus != 'success' && record.financialEvidence?.payments_complete == true) ||
                     (record.paymentEvents?.any { !(it instanceof Map) })) return failed
+                if (firstPageEvents && record.paymentEvents?.any { event ->
+                    event.order_id != order?.orderId || (event.complete == true && !observations.any { row ->
+                        AmazonPaymentObservations.corroborates(row, event)
+                    })
+                }) return failed
                 if (!order) continue
                 if (
                     ((ordersStatus == 'failed' || cancellations.containsKey(order.orderId)) && order.financialEvidence.purchase_eligible == true)) return failed
@@ -257,6 +264,10 @@ class AmazonRetrievalResult {
     final Map<String, String> cancellations
     final List<Map> observations
     final Map capture
+
+    boolean isPaymentsUsable() {
+        paymentsStatus == 'success' || (paymentsStatus == 'partial' && capture.mode == 'first_page' && capture.health == 'loaded')
+    }
 
     AmazonRetrievalResult(String ordersStatus, String paymentsStatus, List<AmazonOrder> records, Map<String, String> cancellations = [:], List<Map> observations = [], Map capture = [:]) {
         this.ordersStatus = ordersStatus
