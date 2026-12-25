@@ -742,8 +742,16 @@ def browser_auth_forms(config, session_class, origin):
             last_status = None
             destinations = []
             destinations_truncated = False
+            browser_response = None
+            self._credentials_entered = False
 
             def diagnostic(event, inspect_page=False):
+                # Keep stage failures precise, but print destination details only
+                # once per browser cycle rather than on every transition.
+                summary = event == 'failed' or self.amazon_session.bridge_browser_stage == 'browser_cookie_transfer'
+                if not summary and not (event == 'start' and self.amazon_session.bridge_browser_stage in
+                                        ('browser_start', 'browser_sign_in')):
+                    return
                 # Destination metadata excludes URL paths, queries and credentials.
                 # Other fields are fixed enums, counts and booleans. Never emit a URL,
                 # exception/console text, HTML, form values or request payloads.
@@ -786,7 +794,8 @@ def browser_auth_forms(config, session_class, origin):
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     timeout_seconds=config.browser_timeout, location=location,
                     last_status=last_status, requests=counts, page_probe=probe, page_state=state,
-                    destinations=destinations, destinations_truncated=destinations_truncated)), file=sys.stderr)
+                    destinations=destinations if summary else [],
+                    destinations_truncated=destinations_truncated if summary else False)), file=sys.stderr)
 
             def allowed(url, same_origin=True):
                 target = urlsplit(url)
@@ -807,7 +816,8 @@ def browser_auth_forms(config, session_class, origin):
                 counts['requests'] += 1
                 # Challenge resources may live on other HTTPS hosts. Initial and
                 # final URLs, and all requests-based credentials, remain Amazon-only.
-                permitted = allowed(route.request.url, same_origin=False)
+                permitted = allowed(route.request.url, same_origin=(self._credentials_entered or
+                    route.request.is_navigation_request() or route.request.method not in ('GET', 'HEAD')))
                 target = urlsplit(route.request.url)
                 if permitted and target.hostname != origin.hostname:
                     counts['allowed_cross_origin'] += 1
@@ -871,6 +881,8 @@ def browser_auth_forms(config, session_class, origin):
                         context.route_web_socket("**/*", lambda socket: socket.close())
                         self._inject_cookies(context, last_response.url)
                         page = context.new_page()
+                        self._document = None
+                        page.on('response', lambda document: self._remember_document(page, document))
                         self.amazon_session.bridge_browser_stage = 'browser_navigation'
                         diagnostic('start')
                         page.goto(last_response.url)
@@ -883,11 +895,17 @@ def browser_auth_forms(config, session_class, origin):
                         diagnostic('start')
                         page.wait_for_url(lambda url: not self._is_challenge_url(url, last_response.url))
                         diagnostic('complete', inspect_page=True)
+                        self.amazon_session.bridge_browser_stage = 'browser_sign_in'
+                        diagnostic('start')
+                        if not allowed(page.url):
+                            raise ValueError("Refused browser sign-in outside the configured Amazon HTTPS origin")
+                        browser_response = self._continue_in_browser(page, None)
                         self.amazon_session.bridge_browser_stage = 'browser_cookie_transfer'
                         final_url = page.url
                         if not allowed(final_url):
                             raise ValueError("Refused a browser redirect outside the configured Amazon HTTPS origin")
                         self._harvest_cookies(context)
+                        diagnostic('complete', inspect_page=True)
                     except Exception:
                         diagnostic('failed', inspect_page=True)
                         raise
@@ -898,7 +916,7 @@ def browser_auth_forms(config, session_class, origin):
                 os.environ.update(previous_environment)
             self.amazon_session.bridge_browser_stage = 'browser_requests_resume'
             diagnostic('start')
-            response = self.amazon_session.get(final_url, persist_cookies=True)
+            response = browser_response if browser_response is not None else self.amazon_session.get(final_url, persist_cookies=False)
             diagnostic('complete')
             self.amazon_session.bridge_browser_stage = None
             self.clear_form()
@@ -908,6 +926,27 @@ def browser_auth_forms(config, session_class, origin):
         pass
 
     class BrowserJSForm(GuardedBrowserForm, PlaywrightJSAuthForm):
+        def _select_browser_form(self, page, response):
+            from amazonauth.forms import CaptchaForm
+
+            for form in self.amazon_session.auth_forms:
+                if isinstance(form, CaptchaForm) and form.select_form(self.amazon_session, response.parsed):
+                    raise LoginRequired('Amazon CAPTCHA challenge')
+            return super()._select_browser_form(page, response)
+
+        def _submit_in_browser(self, form, index, page, output_dir):
+            # Check the actual DOM action before filling fields. Once credentials
+            # enter the page, no cross-host traffic may leave this browser context.
+            target = urlsplit(page.url)
+            action = urlsplit(page.locator('form').nth(index).evaluate('(form) => form.action'))
+            for destination in (target, action):
+                if (destination.scheme != 'https' or destination.hostname != origin.hostname or
+                        destination.port not in (None, 443) or destination.username is not None or
+                        destination.password is not None):
+                    raise ValueError('Refused browser credentials outside the configured Amazon HTTPS origin')
+            self._credentials_entered = True
+            return super()._submit_in_browser(form, index, page, output_dir)
+
         def _on_challenge_page(self, page, context, output_dir):
             # The challenge may already have resolved during goto(). Unlike
             # upstream, do not require a successful page to grow again.

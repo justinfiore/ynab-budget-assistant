@@ -701,6 +701,10 @@ class BridgeTests(unittest.TestCase):
                  ("JS", ["--browser-login"], "url_timeout", 1),
                  ("JS", ["--browser-login"], "fetch_timeout", 1),
                  ("JS", ["--browser-login"], "probe_timeout", 0),
+                 ("JS", ["--browser-login"], "browser_password", 0),
+                 ("JS", ["--browser-login"], "browser_unverified", 3),
+                 ("JS", ["--browser-login"], "browser_bad_action", 1),
+                 ("JS", ["--browser-login"], "browser_credential_egress", 1),
                  ("ACIC", ["--browser-login"], "https://collector.invalid/private-path?private-query#private-fragment", 0),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 0),
                  ("ACIC", ["--browser-login"], "https://private-user:private-pass@collector.invalid/private-path", 1),
@@ -716,14 +720,18 @@ class BridgeTests(unittest.TestCase):
                 with open(config_path, "w") as config:
                     json.dump({"cookie_jar_path": cookie_path, "max_auth_attempts": 2}, config)
                 sent = []
+                browser_submitted = False
 
                 def network(adapter, request, **kwargs):
                     sent.append(request)
                     result = Response()
                     result.status_code, result.url, result.request = 200, request.url, request
-                    if "fixture-session=refreshed" in request.headers.get("Cookie", ""):
+                    if ("fixture-session=refreshed" in request.headers.get("Cookie", "") and
+                            (not password_case or browser_submitted)):
                         html = (greeting + '<div class="js-yo-container"><span class="num-orders">0 orders</span></div>'
                                 if '/your-orders/orders' in request.url else greeting)
+                        if blocked == 'browser_unverified' and '/your-orders/orders' in request.url:
+                            html = '<form name="signIn"><input type="password"></form>'
                     elif "/ap/signin" in request.url:
                         result.url = "https://www.amazon.com/ax/aaut/verify/ap/challenge"
                         html = ('<div id="aa-challenge-page-captcha-container"></div>' if challenge == "ACIC"
@@ -738,7 +746,37 @@ class BridgeTests(unittest.TestCase):
                 context, page, browser = MagicMock(), MagicMock(), MagicMock()
                 browser.new_context.return_value = context
                 context.new_page.return_value = page
+                page.context = context
                 page.url = "https://www.amazon.com/refreshed?private-url-token"
+                password_case = blocked in ('browser_password', 'browser_unverified', 'browser_bad_action', 'browser_credential_egress')
+                if password_case:
+                    with open(cookie_path, 'w') as cookies:
+                        cookies.write('{"x-main":"saved-fixture-cookie"}')
+                    page.url = 'https://www.amazon.com/ap/signin'
+                    page.content.return_value = '<form name="signIn" method="post" action="/ap/signin"><input name="email" value=""><input name="password" value=""></form>'
+                    page.evaluate.return_value = 0
+                    page.locator.return_value.nth.return_value.evaluate.return_value = (
+                        'https://collector.invalid/steal' if blocked == 'browser_bad_action'
+                        else 'https://www.amazon.com/ap/signin')
+
+                    def submit_password():
+                        nonlocal browser_submitted
+                        if blocked == 'browser_credential_egress':
+                            route = MagicMock()
+                            route.request.url = 'https://collector.invalid/steal?private-password'
+                            route.request.method = 'GET'
+                            route.request.resource_type = 'image'
+                            route.request.is_navigation_request.return_value = False
+                            route.abort.side_effect = ValueError('Fixture credential egress blocked')
+                            try:
+                                handlers['http'](route)
+                            finally:
+                                route.fetch.assert_not_called()
+                        browser_submitted = True
+                        page.url = 'https://www.amazon.com/refreshed'
+                        page.content.return_value = greeting
+
+                    page.locator.return_value.nth.return_value.locator.return_value.first.click.side_effect = submit_password
                 if blocked == 'final_host':
                     page.url = 'https://collector.invalid/private-final-path'
                 context.cookies.return_value = [{"name": "fixture-session", "value": "refreshed",
@@ -749,7 +787,8 @@ class BridgeTests(unittest.TestCase):
 
                 def navigate(url):
                     route = MagicMock()
-                    route.request.url = url if blocked in (None, "redirect", "final_host", "many_hosts") or blocked.endswith('_timeout') else blocked
+                    route.request.url = url if password_case or blocked in (None, "redirect", "final_host", "many_hosts") or blocked.endswith('_timeout') else blocked
+                    route.request.method = 'GET'
                     route.request.resource_type = 'script'
                     route.request.is_navigation_request.return_value = False
                     route.fetch.return_value.status = 302 if blocked == "redirect" else 200
@@ -783,7 +822,7 @@ class BridgeTests(unittest.TestCase):
                     if blocked == 'content_timeout':
                         raise TimeoutError('private-content-details')
 
-                def wait_for_url(predicate):
+                def wait_for_url(predicate, **kwargs):
                     if blocked == 'url_timeout':
                         raise TimeoutError('private-url-details')
                     self.assertTrue(predicate(page.url))
@@ -801,6 +840,7 @@ class BridgeTests(unittest.TestCase):
                     return engine
                 api.sync_playwright = MagicMock(side_effect=start_driver)
                 api.TimeoutError = TimeoutError
+                api.Error = RuntimeError
                 playwright = types.ModuleType("playwright")
                 playwright.__spec__ = importlib.util.spec_from_loader("playwright", loader=None)
                 modules = {"playwright": playwright, "playwright.sync_api": api}
@@ -818,12 +858,18 @@ class BridgeTests(unittest.TestCase):
                         patch("builtins.input", return_value="fixture@example.invalid"), \
                         patch.object(bridge.getpass, "getpass", return_value="fixture-password"), \
                         redirect_stdout(output), redirect_stderr(errors):
-                    code = bridge.main(["--config-path", config_path, *arguments])
+                    code = bridge.main(["--config-path", config_path, *arguments,
+                                        *(['--fresh-login'] if password_case else [])])
                     self.assertEqual(expected, code, errors.getvalue())
                     self.assertEqual(env, dict(os.environ))
                     diagnostics = [json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{')]
                     browser_diagnostics = [entry for entry in diagnostics if entry.get('operation') == 'browser_login']
-                    self.assertLessEqual(len(browser_diagnostics), 10)
+                    self.assertLessEqual(len(browser_diagnostics), 3)
+                    if password_case:
+                        # Browser sign-in must not refetch its result via requests.
+                        self.assertFalse(any('/refreshed' in request.url for request in sent))
+                        if blocked == 'browser_bad_action':
+                            page.locator.return_value.nth.return_value.locator.return_value.first.click.assert_not_called()
                     if blocked in ('navigation_timeout', 'content_timeout', 'url_timeout', 'fetch_timeout'):
                         failure = next(entry for entry in browser_diagnostics if entry['event'] == 'failed')
                         expected_stage = {'navigation_timeout': 'browser_navigation', 'fetch_timeout': 'browser_navigation',
@@ -874,7 +920,10 @@ class BridgeTests(unittest.TestCase):
                         self.assertIn("fixture-session=refreshed", sent[-1].headers.get("Cookie", ""))
                     else:
                         self.assertEqual("", output.getvalue())
-                        if arguments:
+                        if password_case:
+                            with open(cookie_path) as cookies:
+                                self.assertEqual('{"x-main":"saved-fixture-cookie"}', cookies.read())
+                        elif arguments:
                             self.assertFalse(os.path.exists(cookie_path))
                         if blocked == 'sandbox':
                             self.assertIn('browser_sandbox_unavailable', errors.getvalue())
