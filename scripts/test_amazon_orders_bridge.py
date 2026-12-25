@@ -1511,8 +1511,7 @@ class BridgeTests(unittest.TestCase):
         pending = html.replace(order_row, '<div><div><span class="a-size-base a-color-base">Pending</span></div></div>' + order_row)
         session.post = lambda *args, **kwargs: response(pending)
         session.bridge_capture = bridge.PaymentCapture(30)
-        with self.assertRaises(bridge.CaptureStopped):
-            bridge.payment_history(session, 30, number)
+        self.assertEqual([], bridge.payment_history(session, 30, number))
         self.assertEqual([-1729], [r['signed_cents'] for r in session.bridge_capture.rows()])
         self.assertEqual('pending', session.bridge_capture.rows()[0]['status'])
 
@@ -1700,6 +1699,43 @@ class BridgeTests(unittest.TestCase):
             orderData=[dict(orderDisplayString='Order #113-8849250-2919462')],
             paymentMethodDisplayStringData=dict(paymentMethodName='Visa',paymentMethodNumber=dict(lastDigits='1234'))), **changes)
 
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_observed_json_shape_approved_charge_refund_and_pending(self):
+        # Entirely synthetic values, with the field layout observed in raw capture.
+        def row(status, amount, kind, label, number):
+            return dict(formattedDate=dt.date.today().strftime('%B %d, %Y'), formattedAmount=amount,
+                orderData=[dict(orderDisplayString='Order #' + number,
+                               orderDetailsUrl='https://www.amazon.com/order-details?orderID=' + number)],
+                paymentMethodDisplayStringData=dict(paymentMethodName='Visa Debit Card •••• 0012'),
+                statusInfo=dict(status=status, label=label, amountDetailsStatusType=kind),
+                statementDescriptor='AMAZON SYNTHETIC', transactionFilterTags=['REFUND'] if kind == 'Refund' else [],
+                transactionKey='sample|USD|17.29|' + number)
+        rows = [row('Approved', '-$17.29', 'Charge', 'Charged', '111-1111111-1111111'),
+                row('Approved', '$3.41', 'Refund', 'Refunded', '222-2222222-2222222'),
+                row('Pending', '-$29.83', 'Charge', 'Pending', '333-3333333-3333333')]
+        session, calls = self.payment_session([self.payment_page(rows)])
+        capture = bridge.PaymentCapture(30, 'first_page', True)
+        session.bridge_capture = capture
+        with patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Live HTTP forbidden')):
+            events = bridge.payment_history(session, 30)
+        self.assertEqual([-1729, 341], [event['signed_cents'] for event in events])
+        self.assertTrue(all(event['complete'] for event in events))
+        self.assertEqual(['python:visa debit card:0012'] * 2, [event['payment_identity'] for event in events])
+        self.assertEqual(['settled', 'settled', 'pending'], [r['status'] for r in capture.rows()])
+        self.assertEqual((2, 0, 'loaded'), (capture.data['validated_rows'], capture.data['rejected_rows'], capture.data['health']))
+        self.assertEqual(1, len(calls))
+        for change in [dict(statusInfo=dict(status='Unknown', label='Charged', amountDetailsStatusType='Charge')),
+                       dict(status='Pending'),
+                       dict(paymentMethodDisplayStringData=dict(paymentMethodName='Visa Debit Card •••• 0012',
+                                                                paymentMethodNumber=dict(lastDigits='9999'))),
+                       dict(orderData=[])]:
+            with self.subTest(change=change):
+                session, _ = self.payment_session([self.payment_page([dict(rows[0], **change)])])
+                session.bridge_capture = bridge.PaymentCapture(30, 'first_page', True)
+                with self.assertRaises(bridge.CaptureStopped):
+                    bridge.payment_history(session, 30)
+                self.assertEqual(0, session.bridge_capture.data['validated_rows'])
+
     @staticmethod
     def payment_page(rows, more=False, cursor=None, continuation=False):
         from bs4 import BeautifulSoup
@@ -1836,7 +1872,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(0,code)
         self.assertEqual('partial',root['outcomes']['payments'])
         self.assertEqual('partial',root['payment_capture']['coverage'])
-        self.assertEqual(5,root['payment_capture']['rejected_rows'])
+        self.assertEqual(4,root['payment_capture']['rejected_rows'])  # Valid pending rows are excluded, not malformed.
         observations = root['payment_observations']
         self.assertEqual(2,observations[0]['multiplicity'])
         self.assertTrue(observations[0]['ambiguous'])

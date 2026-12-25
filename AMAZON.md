@@ -46,6 +46,16 @@ enrichment journal to force recovery. Fixture tests do not contact Amazon.
 
 ## Disposable retrieval caches
 
+The JSON payment parser accepts the observed masked card description (for example,
+`Visa Debit Card •••• 0012`) and nested `statusInfo.status`. By explicit matching
+policy, `Approved` qualifies for the existing internal `settled` eligibility
+label; this is not a claim about bank settlement. `Pending` rows remain diagnostic
+observations and never become matching payment events. Their presence alone does
+not invalidate an otherwise qualified page. Unknown or conflicting statuses and
+conflicting card digits remain unqualified. First-page observations still cannot
+authorize financial writes, even when all rows parse. The composite `transactionKey`
+is not treated as a proven unique payment identifier.
+
 `retailers.amazon.cache.enabled` defaults to true and `retention_days` defaults
 to 10. Retention accepts only positive whole days. The parsed owner-only, locked,
 atomically replaced files are `<resolved journal_file>.orders-cache.json` and

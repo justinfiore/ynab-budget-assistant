@@ -493,14 +493,25 @@ def payment_history(session, days, order_id=None, replay_rows=None):
                 method = method.strip().lower() if isinstance(method, str) else ""
                 digits = payment.get("paymentMethodNumber")
                 digits = digits.get("lastDigits") if isinstance(digits, dict) else None
+                masked = re.fullmatch(r'([a-z][a-z0-9 -]{0,79}) •{4} ([0-9]{4})', method)
+                if masked:
+                    method = masked[1].strip()
+                    digits = masked[2] if digits is None or digits == masked[2] else ''
                 identity = "python:" + method + ":" + digits if re.fullmatch(r"[a-z0-9 -]{1,80}", method) and isinstance(digits, str) and re.fullmatch(r"\d{4}", digits) else None
-                status = {"Completed": "settled", "Settled": "settled", "Pending": "pending"}.get(row.get("status"), "unknown") if isinstance(row.get('status'), str) else 'unknown'
+                status_info = row.get('statusInfo')
+                raw_status = status_info.get('status') if isinstance(status_info, dict) else (None if 'statusInfo' in row else row.get('status'))
+                # Approved qualifies by user policy; settled is the existing
+                # internal eligibility label, not a bank-settlement assertion.
+                status = {'Approved': 'settled', 'Completed': 'settled', 'Settled': 'settled',
+                          'Pending': 'pending'}.get(raw_status, 'unknown') if isinstance(raw_status, str) else 'unknown'
+                if isinstance(status_info, dict) and row.get('status') is not None and row['status'] != raw_status:
+                    status = 'unknown'
                 checks = dict(date_missing=row.get('formattedDate') is None,
                     date_invalid=row.get('formattedDate') is not None and date is None,
                     date_future=date is not None and date > dt.date.today(),
                     amount_missing=raw_amount is None, amount_invalid=raw_amount is not None and amount is None,
                     currency_unknown=currency is None, currency_unsupported=currency is not None and currency != 'USD',
-                    status_missing=row.get('status') is None, status_unrecognized=row.get('status') is not None and status == 'unknown',
+                    status_missing=raw_status is None, status_unrecognized=raw_status is not None and status == 'unknown',
                     method_missing=payment.get('paymentMethodName') is None,
                     method_invalid=payment.get('paymentMethodName') is not None and re.fullmatch(r'[a-z0-9 -]{1,80}', method) is None,
                     digits_missing=digits is None,
@@ -513,12 +524,14 @@ def payment_history(session, days, order_id=None, replay_rows=None):
                 observation = dict(order_ids=ids, date=str(date) if date else None, signed_cents=amount,
                                    currency=currency, status=status, payment_identity=identity, source_id=source_id)
                 self.raw_observations.append(observation)
-                valid = bool(len(ids) == 1 and len(references) == 1 and date and date <= dt.date.today() and amount and currency == 'USD' and identity and status == "settled")
+                valid = bool(len(ids) == 1 and len(references) == 1 and date and date <= dt.date.today() and amount and currency == 'USD' and identity and status in ('settled', 'pending'))
                 if not valid:
                     self.rejected += 1
                     self.qualified = False
-                else:
+                elif status == 'settled':
                     self.validated += 1
+                if valid and status == 'pending':
+                    continue  # Retain the observation, never a matching event.
                 result.append(SimpleNamespace(completed_date=date, grand_total=Decimal(amount) / 100 if amount is not None else None,
                     order_number=ids[0] if len(ids) == 1 else None, payment_method=method, payment_method_last_4=digits,
                     bridge_pending=not valid))
@@ -654,7 +667,7 @@ def payment_history(session, days, order_id=None, replay_rows=None):
             # Rows can be reordered within a page. Require newest-first page
             # ranges and a wholly older page before stopping, keeping the full
             # inclusive boundary. Order ledgers must instead reach their end.
-            dates = [date_value(value(t, 'completed_date')) for t in loaded]
+            dates = [date_value(row['date']) for row in rows]
             if (any(d is None for d in dates) or
                     (previous_oldest and dates and max(dates) > previous_oldest)):
                 raise CaptureStopped("unordered_history")
