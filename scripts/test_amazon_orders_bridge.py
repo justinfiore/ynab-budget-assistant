@@ -112,6 +112,23 @@ class BridgeTests(unittest.TestCase):
             code = bridge.main(["--config-path", "/safe/config.yml", *arguments])
         return code, output.getvalue(), errors.getvalue(), calls
 
+    def test_auth_exit_reports_fixed_stage_and_trigger_without_exception_text(self):
+        for kwargs, stage, trigger in [
+                ({'challenge': True}, 'session_login', 'interactive_input'),
+                ({'session_error': RedirectError('private-url?secret')}, 'session_login', 'signin_redirect'),
+                ({'history_error': RedirectError('private-url?secret')}, 'order_list', 'signin_redirect'),
+                ({'session_error': bridge.LoginRequired('Amazon browser challenge')}, 'session_login', 'browser_challenge'),
+                ({'session_error': bridge.LoginRequired('Amazon CAPTCHA challenge')}, 'session_login', 'captcha'),
+                ({'session_error': bridge.LoginRequired('private-exception')}, 'session_login', 'unknown')]:
+            with self.subTest(stage=stage, trigger=trigger):
+                code, output, errors, _ = self.run_bridge(**kwargs)
+                self.assertEqual(3, code)
+                self.assertEqual('', output)
+                self.assertEqual(dict(operation='authentication_required', stage=stage, trigger=trigger),
+                                 json.loads(errors.splitlines()[0]))
+                self.assertNotIn('private-', errors)
+                self.assertNotIn('sensitive challenge data', errors)
+
     def test_exact_inclusive_boundaries_across_years_and_deduplicates(self):
         for today, expected_years in [(dt.date(2026, 11, 21), [2025, 2026]),
                                       (dt.date(2027, 1, 1), [2025, 2026, 2027])]:

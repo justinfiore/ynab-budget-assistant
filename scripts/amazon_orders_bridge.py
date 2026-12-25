@@ -1223,6 +1223,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
     orders_class = getattr(importlib.import_module("amazonorders.orders"), "AmazonOrders")
     auth_errors = importlib.import_module("amazonauth.exception")
     try:
+        capture.auth_stage = 'session_login'
         session.login()
         orders = orders_class(session, config=config)
         cutoff = dt.date.today() - dt.timedelta(days=look_back_days)
@@ -1234,6 +1235,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
         detail_attempts = 0
         try:
             for year in range(cutoff.year, dt.date.today().year + 1):
+                capture.auth_stage = 'order_list'
                 summaries = orders.get_orders(year=year, full_details=False,
                                               family_member_id="self" if account_only else None)
                 for order in summaries:
@@ -1258,6 +1260,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     if detail_attempts >= 200:
                         raise RetrievalLimitExceeded("Order detail bound")
                     detail_attempts += 1
+                    capture.auth_stage = 'order_detail'
                     history.append(orders._build_order(order.parsed, full_details=True, current_index=order.index))
         except (LoginRequired, RetrievalLimitExceeded, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
             raise
@@ -1274,6 +1277,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
         if transaction_evidence:
             recent_complete = True
             try:
+                capture.auth_stage = 'payment_history'
                 recent = payment_history(session, look_back_days)
             except (LoginRequired, TransactionLoadFailure, CaptureStopped, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
                 raise
@@ -1300,6 +1304,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                             raise RetrievalLimitExceeded("Order detail bound")
                         detail_attempts += 1
                         try:
+                            capture.auth_stage = 'order_detail'
                             by_id[number] = orders.get_order(number)
                         except (LoginRequired, auth_errors.AmazonAuthRedirectError, auth_errors.AmazonAuthSignInError):
                             raise
@@ -1311,6 +1316,7 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                 complete = False
                 if number in seen:
                     try:
+                        capture.auth_stage = 'order_payment_ledger'
                         ledger = payment_history(session, look_back_days, number)
                         complete = bool(ledger) and all(e["complete"] and e["order_id"] == number for e in ledger)
                         charges = [e for e in ledger if (e["signed_cents"] or 0) < 0]
@@ -1504,7 +1510,21 @@ def main(argv=None):
                     'cancellations': [{'order_number': key, 'order_placed_date': date} for key, date in cancellations.items()]}
         print(json.dumps(envelope, default=str, separators=(",", ":")))
         return 0
-    except LoginRequired:
+    except LoginRequired as error:
+        # Map only our fixed signals. Exception text and upstream prompt text
+        # may contain secrets and must never reach acquisition logs.
+        trigger = {
+            'Amazon authentication requires interactive input': 'interactive_input',
+            'Amazon browser challenge': 'browser_challenge',
+            'Amazon CAPTCHA challenge': 'captcha',
+            'Amazon payments requires sign-in confirmation': 'payment_signin_redirect',
+            'Amazon sign-in is required': 'signin_redirect',
+            'Amazon rejected sign-in': 'signin_rejected',
+        }.get(str(error), 'unknown')
+        stage = getattr(locals().get('capture'), 'auth_stage', 'unknown')
+        if stage not in {'session_login', 'order_list', 'order_detail', 'payment_history', 'order_payment_ledger'}:
+            stage = 'unknown'
+        print(json.dumps(dict(operation='authentication_required', stage=stage, trigger=trigger)), file=sys.stderr)
         print("Amazon login required; use --login or the optional --browser-login with the same --config-path; unattended browser/CAPTCHA flows are disabled", file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE
     except TransactionLoadFailure as error:

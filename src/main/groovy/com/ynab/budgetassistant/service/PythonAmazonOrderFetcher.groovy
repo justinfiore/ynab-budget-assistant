@@ -73,6 +73,13 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             if (line.length() > 1024) return
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
+                if (d.operation == 'authentication_required') {
+                    if (d.keySet() != (['operation','stage','trigger'] as Set) ||
+                        !(d.stage in ['unknown','session_login','order_list','order_detail','payment_history','order_payment_ledger']) ||
+                        !(d.trigger in ['unknown','interactive_input','browser_challenge','captcha','payment_signin_redirect','signin_redirect','signin_rejected'])) return
+                    logger.warn('Amazon authentication required: stage={} trigger={}', d.stage, d.trigger)
+                    return
+                }
                 if (d.operation == 'payment_fields') {
                     if (d.keySet() != (['transport','operation','rows','fields'] as Set) || d.transport != 'requests' ||
                         !(d.rows instanceof Integer) || d.rows < 0 || d.rows > 1000 ||

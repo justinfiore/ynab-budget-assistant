@@ -270,5 +270,31 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         logger.detachAppender(appender)
     }
 
+    def 'authentication diagnostics accept only fixed stages triggers and keys'() {
+        given:
+        Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
+        def appender = new ListAppender()
+        appender.start()
+        logger.addAppender(appender)
+        Map diagnostic = [operation:'authentication_required',stage:'payment_history',trigger:'payment_signin_redirect']
+        String stderr = [diagnostic, diagnostic + [stage:'private-stage'],
+            diagnostic + [trigger:'private-trigger'], diagnostic + [url:'private-url']].collect {
+            new ObjectMapper().writeValueAsString(it)
+        }.join('\n')
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,3,'',stderr) }
+        def fetcher = new PythonAmazonOrderFetcher(config,runner)
+
+        when:
+        fetcher.fetchOutcomes()
+
+        then:
+        fetcher.loginRequired
+        appender.list*.formattedMessage.count { it == 'Amazon authentication required: stage=payment_history trigger=payment_signin_redirect' } == 1
+        !appender.list*.formattedMessage.join('\n').contains('private-')
+
+        cleanup:
+        logger.detachAppender(appender)
+    }
+
     private static String resource(String name) { PythonAmazonOrderFetcher_UT.getResource('/python/' + name + '.json').text }
 }
