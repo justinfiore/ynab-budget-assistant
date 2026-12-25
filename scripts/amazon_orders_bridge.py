@@ -722,7 +722,7 @@ def serialize(order):
 def verify_runtime():
     if sys.version_info < (3, 11, 5):
         raise RuntimeError("Use a maintained Python runtime")
-    for package, version in (("amazon-orders", "6.0.0"), ("amazon-auth", "1.1.0")):
+    for package, version in (("amazon-orders", "6.0.4"), ("amazon-auth", "1.1.5")):
         if importlib.metadata.version(package) != version:
             raise RuntimeError("Install the reviewed requirements lock")
 

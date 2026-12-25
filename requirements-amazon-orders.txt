@@ -1,8 +1,8 @@
 # Optional Amazon bridge base runtime; CPython >=3.11.5 on wheel-supported platforms.
-# Generated with uv 0.12.9; PyPI metadata and OSV checked 2026-11-22.
+# Base dependencies generated with uv 0.12.9; Amazon package hashes updated from PyPI 2026-12-25.
 # Install: python -m pip install --require-hashes -r requirements-amazon-orders.txt
 # Regenerate (then re-audit every resolved version):
-# printf 'amazon-orders==6.0.0\namazon-auth==1.1.0\nsoupsieve==4.1.3\n' | uv pip compile - --python-version 3.11.5 --universal --only-binary :all: --emit-build-options --generate-hashes --no-header --no-annotate
+# printf 'amazon-orders==6.0.4\namazon-auth==1.1.5\nsoupsieve==4.1.3\n' | uv pip compile - --python-version 3.11.5 --universal --only-binary :all: --emit-build-options --generate-hashes --no-header --no-annotate
 # Keep Soup Sieve >=4: older Python patch releases otherwise resolve vulnerable 2.x.
 # No browser/CAPTCHA extras: do not install amazon-orders[browser] over this lock.
 # Optional manual --browser-login has a separate environment and hash lock:
@@ -11,12 +11,12 @@
 # uv includes source hashes too; --only-binary below forbids source builds.
 --only-binary :all:
 
-amazon-auth==1.1.0 \
-    --hash=sha256:d2bc77702b1e4f6a6cc5f6a2a14b2e84cd7ecba48737c1f9de50ee6c087e7c8b \
-    --hash=sha256:fecf10d4f523ad051c55c7c4445f0ac5800fa0e4e67d0415a70889ea3738e234
-amazon-orders==6.0.0 \
-    --hash=sha256:0dec98713bbd013cb00ff3054201acfbf84bdfe0706169efb21f17c198ed5260 \
-    --hash=sha256:7fcf60b46d4165c4c2833264112677e65ff0bd2bf66e10cd5da2b6da50a2a2d8
+amazon-auth==1.1.5 \
+    --hash=sha256:1a3abe266a61b55ce0fff797be1fc63c6c65a7abec1c8bcd990686257548f869 \
+    --hash=sha256:d1ad1b4d4522b0ef6fad39140018e1afb4ba96f2c8a1fd6d2a2d8dd7a3929ff1
+amazon-orders==6.0.4 \
+    --hash=sha256:7af22c7ec36257f94e9762a7062a0c9e649e4a5bac73207f87bd27aa4a4b170c \
+    --hash=sha256:c0deb12253cbaa93aa12b9ebfcbe46857554bc38478cb808ecdba3def343125f
 beautifulsoup4==4.15.0 \
     --hash=sha256:288e3ca7d54b06f2ac191970bc275c1939cb46d450b255bf6718b04aa37ab4f7 \
     --hash=sha256:d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9

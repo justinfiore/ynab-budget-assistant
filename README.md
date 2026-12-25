@@ -14,7 +14,7 @@ A YNAB-specific purchase categorization assistant for Amazon, Walmart and Sheetz
   - Amazon Subscribe & Save delivery notifications
   - Amazon refund notifications
    - CSV export files
-   - Optional Python order-history fetcher using `amazon-orders==6.0.0`
+   - Optional Python order-history fetcher using `amazon-orders==6.0.4`
   - Special handling for Subscribe & Save orders with "S&S:" prefix
   - Automatic refund detection and processing with positive amounts
   - Optional no-default item categorization, exact purchase/refund splits and guarded uncategorized fallback; see [Amazon setup and safety](AMAZON.md)

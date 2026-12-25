@@ -137,6 +137,9 @@ fetching and guarded login require the configured Amazon HTTPS origin for every
 request and redirect, enforce TLS verification and 10/30-second connect/read
 timeouts, ignore proxy/CA environment settings and `.netrc`, and keep debug HTML
 capture off. Some Amazon challenges/cross-origin flows will therefore fail closed.
+The pinned authentication library automatically submits Amazon's "I am human"
+checkbox checkpoint when it encounters that checkpoint, including during scheduled
+fetches. It does not enable visual CAPTCHA solvers.
 Do not add unconstrained `amazon-orders[browser]` to this environment. Optional
 manual browser recovery has its own lock and restrictions below; use email/CSV
 when guarded login cannot complete.
@@ -161,7 +164,7 @@ workflow. Run manual login in a clean environment without unrelated secrets.
 it does **not** check the config, whether you are
 signed in or can retrieve orders.
 
-With `amazon-orders==6.0.0`, the defaults are:
+With `amazon-orders==6.0.4`, the defaults are:
 
 - Configuration: `~/.config/amazonorders/config.yml`.
 - Default-account, amazon.com session: `~/.config/amazonorders/cookies.json`.

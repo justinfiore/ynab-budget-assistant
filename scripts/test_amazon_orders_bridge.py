@@ -49,7 +49,7 @@ class BridgeTests(unittest.TestCase):
         calls = []
         self.details = []
         root = types.ModuleType("amazonorders")
-        root.__version__ = "6.0.0"
+        root.__version__ = "6.0.4"
         conf = types.ModuleType("amazonorders.conf")
         conf.AmazonOrdersConfig = lambda **_: object()
         session = types.ModuleType("amazonorders.session")
@@ -389,7 +389,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([], calls)
         payload = json.loads(output)
         self.assertEqual(3, payload["schema_version"])
-        self.assertEqual("6.0.0", payload["package_version"])
+        self.assertEqual("6.0.4", payload["package_version"])
 
     def test_import_session_and_upstream_failures_are_stderr_only(self):
         output, errors = io.StringIO(), io.StringIO()
@@ -478,7 +478,7 @@ class BridgeTests(unittest.TestCase):
                         return result
 
                     output, errors = io.StringIO(), io.StringIO()
-                    versions = {'amazon-orders': '6.0.0', 'amazon-auth': '1.1.0',
+                    versions = {'amazon-orders': '6.0.4', 'amazon-auth': '1.1.5',
                                 'playwright': '1.65.2', 'greenlet': '3.5.6'}
                     # No challenge is executed here. The separate browser contract
                     # test covers actual handlers with a simulated browser engine.
@@ -514,6 +514,40 @@ class BridgeTests(unittest.TestCase):
                 redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             bridge.main(['--config-path', 'unused.yml', '--fresh-login'])
         self.assertEqual(2, error.exception.code)
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
+    def test_checkpoint_continues_with_guarded_amazon_requests(self):
+        from requests import Response
+
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = os.path.join(directory, 'config.yml')
+            with open(config_path, 'w') as config:
+                json.dump({'cookie_jar_path': os.path.join(directory, 'cookies.json')}, config)
+            calls = []
+
+            def network(adapter, request, **kwargs):
+                calls.append((request.method, request.url))
+                self.assertTrue(request.url.startswith('https://www.amazon.com/'))
+                result = Response()
+                result.status_code, result.request = 200, request
+                if len(calls) == 1:
+                    result.url = 'https://www.amazon.com/checkpoint/continue'
+                    result._content = b'<input name="token" value="fixture">'
+                else:
+                    result.url, result._content = request.url, b'fixture'
+                return result
+
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch('requests.adapters.HTTPAdapter.send', autospec=True, side_effect=network):
+                session = bridge.create_session(config_path)
+                try:
+                    response = session.get('https://www.amazon.com/your-orders/orders')
+                finally:
+                    session.session.close()
+            self.assertEqual(200, response.response.status_code)
+            self.assertEqual([('GET', 'https://www.amazon.com/your-orders/orders'),
+                              ('POST', 'https://www.amazon.com/checkpoint/validate'),
+                              ('GET', 'https://www.amazon.com/your-orders/orders')], calls)
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
     def test_credentials_and_otp_never_reach_unsafe_form_destinations(self):
@@ -642,7 +676,7 @@ class BridgeTests(unittest.TestCase):
                         json.dump(override if source == "file" else {}, config)
                     env = {"AMAZON_" + key.upper(): json.dumps(val) for key, val in override.items()} if source == "environment" else {}
                     output, errors = io.StringIO(), io.StringIO()
-                    versions = {"amazon-orders": "6.0.0", "amazon-auth": "1.1.0", "playwright": "1.65.2", "greenlet": "3.5.6"}
+                    versions = {"amazon-orders": "6.0.4", "amazon-auth": "1.1.5", "playwright": "1.65.2", "greenlet": "3.5.6"}
                     with patch.dict(os.environ, env, clear=True), patch.object(sys, "path", [directory, *sys.path]), \
                             patch.object(sys.stdin, "isatty", return_value=True), \
                             patch.object(bridge.importlib.metadata, "version", side_effect=versions.__getitem__), \
@@ -735,7 +769,7 @@ class BridgeTests(unittest.TestCase):
                        "HTTPS_PROXY": "http://proxy.invalid", "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH": "/hostile",
                        "PLAYWRIGHT_NODEJS_PATH": "/hostile-node", "NODE_OPTIONS": "--require=/hostile",
                        "NODE_TLS_REJECT_UNAUTHORIZED": "0", "NODE_EXTRA_CA_CERTS": "/hostile-ca"}
-                versions = {"amazon-orders": "6.0.0", "amazon-auth": "1.1.0", "playwright": "1.65.2", "greenlet": "3.5.6"}
+                versions = {"amazon-orders": "6.0.4", "amazon-auth": "1.1.5", "playwright": "1.65.2", "greenlet": "3.5.6"}
                 with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), \
                         patch.object(bridge.importlib.metadata, "version", side_effect=versions.__getitem__), \
                         patch.object(sys.stdin, "isatty", return_value=True), \
@@ -781,7 +815,7 @@ class BridgeTests(unittest.TestCase):
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
         for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:
             output, errors = io.StringIO(), io.StringIO()
-            versions = {"amazon-orders": "6.0.0", "amazon-auth": "1.1.0", "playwright": browser_version}
+            versions = {"amazon-orders": "6.0.4", "amazon-auth": "1.1.5", "playwright": browser_version}
             def version(package):
                 if versions[package] is None:
                     raise importlib.metadata.PackageNotFoundError(package)
@@ -1483,7 +1517,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_preflight_rejects_unreviewed_auth_version(self):
         output, errors = io.StringIO(), io.StringIO()
-        versions = {"amazon-orders": "6.0.0", "amazon-auth": "1.0.0"}
+        versions = {"amazon-orders": "6.0.4", "amazon-auth": "1.0.0"}
         with patch("importlib.metadata.version", side_effect=versions.__getitem__), redirect_stdout(output), redirect_stderr(errors):
             code = bridge.main(["--config-path", "unused.yml", "--preflight"])
         self.assertEqual((1, ""), (code, output.getvalue()))
