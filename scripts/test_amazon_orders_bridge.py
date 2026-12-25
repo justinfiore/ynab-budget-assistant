@@ -1711,7 +1711,7 @@ class BridgeTests(unittest.TestCase):
                 statementDescriptor='AMAZON SYNTHETIC', transactionFilterTags=['REFUND'] if kind == 'Refund' else [],
                 transactionKey='sample|USD|17.29|' + number)
         rows = [row('Approved', '-$17.29', 'Charge', 'Charged', '111-1111111-1111111'),
-                row('Approved', '$3.41', 'Refund', 'Refunded', '222-2222222-2222222'),
+                row('Approved', '$3.41', 'Refund', 'Refunded', 'D22-2222222-2222222'),
                 row('Pending', '-$29.83', 'Charge', 'Pending', '333-3333333-3333333')]
         session, calls = self.payment_session([self.payment_page(rows)])
         capture = bridge.PaymentCapture(30, 'first_page', True)
@@ -1719,6 +1719,7 @@ class BridgeTests(unittest.TestCase):
         with patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Live HTTP forbidden')):
             events = bridge.payment_history(session, 30)
         self.assertEqual([-1729, 341], [event['signed_cents'] for event in events])
+        self.assertEqual(['111-1111111-1111111', 'D22-2222222-2222222'], [event['order_id'] for event in events])
         self.assertTrue(all(event['complete'] for event in events))
         self.assertEqual(['python:visa debit card:0012'] * 2, [event['payment_identity'] for event in events])
         self.assertEqual(['settled', 'settled', 'pending'], [r['status'] for r in capture.rows()])
@@ -1728,7 +1729,8 @@ class BridgeTests(unittest.TestCase):
                        dict(status='Pending'),
                        dict(paymentMethodDisplayStringData=dict(paymentMethodName='Visa Debit Card •••• 0012',
                                                                 paymentMethodNumber=dict(lastDigits='9999'))),
-                       dict(orderData=[])]:
+                       dict(orderData=[]),
+                       dict(orderData=[dict(orderDisplayString='Order #X22-2222222-2222222')])]:
             with self.subTest(change=change):
                 session, _ = self.payment_session([self.payment_page([dict(rows[0], **change)])])
                 session.bridge_capture = bridge.PaymentCapture(30, 'first_page', True)

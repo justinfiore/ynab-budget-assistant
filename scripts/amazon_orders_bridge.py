@@ -472,7 +472,7 @@ def payment_history(session, days, order_id=None, replay_rows=None):
                 references = row.get("orderData")
                 references = references if isinstance(references, list) else []
                 ids = sorted(set(number for reference in references if isinstance(reference, dict)
-                    for number in re.findall(r"\b\d{3}-\d{7}-\d{7}\b", str(reference.get("orderDisplayString", "")))))
+                    for number in re.findall(r"\b(?:[0-9]{3}|D[0-9]{2})-[0-9]{7}-[0-9]{7}\b", str(reference.get("orderDisplayString", "")))))
                 if len(ids) > 50:
                     self.rejected += 1
                     self.qualified = False
@@ -629,7 +629,7 @@ def payment_history(session, days, order_id=None, replay_rows=None):
             identity = "python:" + method + ":" + str(last4) if re.fullmatch(r"[a-z0-9 -]{1,80}", method) and re.fullmatch(r"\d{4}", str(last4)) else None
             facts = [number, str(date), amount, identity]
             key = hashlib.sha256(json.dumps(facts, separators=(",", ":")).encode()).hexdigest()
-            valid = bool(date and amount and re.fullmatch(r"\d{3}-\d{7}-\d{7}", str(number)) and identity and
+            valid = bool(date and amount and re.fullmatch(r"(?:[0-9]{3}|D[0-9]{2})-[0-9]{7}-[0-9]{7}", str(number)) and identity and
                          not value(transaction, "parse_failures") and not value(transaction, "bridge_pending"))
             events.append({"key": key, "order_id": number, "date": str(date) if date else None,
                            "signed_cents": amount, "payment_identity": identity, "currency": "USD",

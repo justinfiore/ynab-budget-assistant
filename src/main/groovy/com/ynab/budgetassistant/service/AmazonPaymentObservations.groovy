@@ -15,7 +15,7 @@ class AmazonPaymentObservations {
     static Map validate(Map row) {
         if (row.keySet() != KEYS || row.version != 1 || row.parser_version != 'requests-v3' ||
             !(row.order_ids instanceof List) || row.order_ids.size() > 50 ||
-            row.order_ids.any { !(it instanceof String) || !(it ==~ /\d{3}-\d{7}-\d{7}/) } ||
+            row.order_ids.any { !(it instanceof String) || !(it ==~ /(?:[0-9]{3}|D[0-9]{2})-[0-9]{7}-[0-9]{7}/) } ||
             row.order_ids != row.order_ids.unique(false).sort(false) ||
             !(row.status in ['settled','pending','unknown']) ||
             (row.currency != null && (!(row.currency instanceof String) || !(row.currency ==~ /[A-Z]{3}/))) ||

@@ -115,7 +115,7 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         given:
         config.amazonTransactionEvidenceEnabled = true
         config.amazonPaymentCaptureMode = mode
-        Map row = BridgeFixture.observation(stop_reason:reason)
+        Map row = BridgeFixture.observation(stop_reason:reason, order_ids:[orderId])
         Map capture = BridgeFixture.envelope().payment_capture + [mode:mode, page_count:1, validated_rows:1,
             observed_start:row.date, observed_end:row.date, coverage:'partial', terminal_stage:stage, health:health, stop_reason:reason]
         String payload = BridgeFixture.json(outcomes:[orders:'success',payments:'partial'],
@@ -134,10 +134,10 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         !result.capture.order_ledgers_complete
 
         where:
-        mode | stage | health | reason | exit
-        'first_page' | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
-        'history' | 'global_continuation' | 'load_failed' | 'load_failure' | 4
-        'history' | 'order_ledger_bootstrap' | 'unavailable' | 'schema_failure' | 0
+        mode | stage | health | reason | exit | orderId
+        'first_page' | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0 | 'D22-2222222-2222222'
+        'history' | 'global_continuation' | 'load_failed' | 'load_failure' | 4 | '111-1111111-1111111'
+        'history' | 'order_ledger_bootstrap' | 'unavailable' | 'schema_failure' | 0 | '111-1111111-1111111'
     }
 
     def 'rejects contradictory captures malformed observations legacy versions and trailing output'() {

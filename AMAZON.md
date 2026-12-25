@@ -55,6 +55,8 @@ not invalidate an otherwise qualified page. Unknown or conflicting statuses and
 conflicting card digits remain unqualified. First-page observations still cannot
 authorize financial writes, even when all rows parse. The composite `transactionKey`
 is not treated as a proven unique payment identifier.
+Payment observations accept both numeric and `Dxx-xxxxxxx-xxxxxxx` order references.
+This does not add digital-order purchase-detail retrieval.
 
 `retailers.amazon.cache.enabled` defaults to true and `retention_days` defaults
 to 10. Retention accepts only positive whole days. The parsed owner-only, locked,
