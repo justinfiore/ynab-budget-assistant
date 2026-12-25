@@ -132,8 +132,8 @@ proxy settings, `PYTHONPATH` and remote-browser overrides are not inherited.
 
 The bridge refuses configured Python class/language/parser extensions before
 importing them, including browser/paid CAPTCHA forms. Remove such overrides from
-the upstream config to use the bridge; it does not silently load them. Both
-fetching and guarded login require the configured Amazon HTTPS origin for every
+the upstream config to use the bridge; it does not silently load them. Requests-based
+fetching and login require the configured Amazon HTTPS origin for every
 request and redirect, enforce TLS verification and 10/30-second connect/read
 timeouts, ignore proxy/CA environment settings and `.netrc`, and keep debug HTML
 capture off. Some Amazon challenges/cross-origin flows will therefore fail closed.
@@ -268,6 +268,10 @@ return to requests. Records include elapsed time, request/error/block counts, th
 last HTTP status, and boolean page indicators. Page probes have a one-second timeout
 and are best-effort; a failed probe does not change the login result. No screenshots,
 page text, console messages, or network payloads are captured.
+Up to ten distinct cross-host or blocked destinations are recorded with scheme,
+hostname, port, resource type, navigation flag and whether the URL was allowed.
+Paths, query strings, fragments and URL credentials are omitted. A truncation flag
+indicates additional destinations; aggregate request counts remain available.
 
 For ACIC or JavaScript challenges that need browser execution, use a separate
 clean environment and the explicitly invoked `--browser-login` mode:
@@ -294,13 +298,17 @@ blocks the Chromium sandbox (for example, through Ubuntu AppArmor's
 user-namespace policy) must be configured by an administrator or replaced with
 a compatible environment; there is no `--no-sandbox` fallback.
 
-Browser HTTPS requests are restricted to the configured Amazon origin; HTTP
+Browser challenge requests may use other HTTPS hostnames on port 443. This allows
+external scripts and challenge resources; it does not restrict them to Amazon-owned
+domains. Initial challenge and final requests-resumption URLs must still use the
+configured Amazon origin, and requests-based credential submissions remain restricted.
+HTTP URLs, nonstandard ports and URL credentials are refused. HTTP
 redirects (even same-origin ones), WebSockets and service workers are blocked.
 Chromium's direct traffic has a dead-end proxy, non-proxied WebRTC UDP is disabled,
 and the Playwright driver and browser receive only runtime/location environment
 variables. TLS bypasses, driver/browser executable overrides, proxy variables and
-account secrets are not inherited by them. Challenges needing external origins,
-HTTP redirects or visual puzzles still fail closed; use email/CSV if necessary.
+account secrets are not inherited by them. Challenges needing HTTP redirects or
+visual puzzles still fail closed; use email/CSV if necessary.
 No live re-authentication is performed by the tests, and successful recovery is
 not guaranteed for every Amazon challenge.
 

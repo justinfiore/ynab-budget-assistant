@@ -701,8 +701,11 @@ class BridgeTests(unittest.TestCase):
                  ("JS", ["--browser-login"], "url_timeout", 1),
                  ("JS", ["--browser-login"], "fetch_timeout", 1),
                  ("JS", ["--browser-login"], "probe_timeout", 0),
-                 ("ACIC", ["--browser-login"], "https://collector.invalid/steal", 1),
-                 ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 1),
+                 ("ACIC", ["--browser-login"], "https://collector.invalid/private-path?private-query#private-fragment", 0),
+                 ("ACIC", ["--browser-login"], "https://www.amazon.com.evil.invalid/steal", 0),
+                 ("ACIC", ["--browser-login"], "https://private-user:private-pass@collector.invalid/private-path", 1),
+                 ("ACIC", ["--browser-login"], "final_host", 1),
+                 ("ACIC", ["--browser-login"], "many_hosts", 0),
                  ("ACIC", ["--browser-login"], "http://www.amazon.com/steal", 1),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com:8443/steal", 1),
                  ("ACIC", ["--browser-login"], "redirect", 1)]
@@ -736,6 +739,8 @@ class BridgeTests(unittest.TestCase):
                 browser.new_context.return_value = context
                 context.new_page.return_value = page
                 page.url = "https://www.amazon.com/refreshed?private-url-token"
+                if blocked == 'final_host':
+                    page.url = 'https://collector.invalid/private-final-path'
                 context.cookies.return_value = [{"name": "fixture-session", "value": "refreshed",
                                                 "domain": "www.amazon.com", "path": "/", "secure": True}]
                 handlers = {}
@@ -744,12 +749,20 @@ class BridgeTests(unittest.TestCase):
 
                 def navigate(url):
                     route = MagicMock()
-                    route.request.url = url if blocked in (None, "redirect") or blocked.endswith('_timeout') else blocked
+                    route.request.url = url if blocked in (None, "redirect", "final_host", "many_hosts") or blocked.endswith('_timeout') else blocked
+                    route.request.resource_type = 'script'
+                    route.request.is_navigation_request.return_value = False
                     route.fetch.return_value.status = 302 if blocked == "redirect" else 200
                     if blocked == 'fetch_timeout':
                         route.fetch.side_effect = TimeoutError('private-fetch-details')
                     route.abort.side_effect = ValueError("Fixture blocked request")
-                    handlers["http"](route)
+                    if blocked == 'many_hosts':
+                        for index in range(12):
+                            route.request.url = f'https://cdn{index}.invalid/private-path'
+                            handlers['http'](route)
+                        route.abort.assert_not_called()
+                    else:
+                        handlers["http"](route)
                     # Check the egress contract, not an unguarded browser redirect.
                     self.assertEqual(0, route.fetch.call_args.kwargs["max_redirects"])
                     socket = MagicMock()
@@ -824,7 +837,21 @@ class BridgeTests(unittest.TestCase):
                         self.assertEqual(1, browser_diagnostics[-1]['requests']['blocked_redirect'])
                         self.assertEqual(302, browser_diagnostics[-1]['last_status'])
                     if blocked and blocked.startswith('http'):
-                        self.assertEqual(1, browser_diagnostics[-1]['requests']['blocked_origin'])
+                        permitted = expected == 0
+                        summary = browser_diagnostics[-1]
+                        self.assertEqual(0 if permitted else 1, summary['requests']['blocked_origin'])
+                        from urllib.parse import urlsplit
+                        destination = urlsplit(blocked)
+                        self.assertEqual([dict(allowed=permitted, scheme=destination.scheme,
+                            hostname=destination.hostname,
+                            port=destination.port or (443 if destination.scheme == 'https' else 80),
+                            resource_type='script', navigation=False)], summary['destinations'])
+                        self.assertFalse(summary['destinations_truncated'])
+                    if blocked == 'many_hosts':
+                        summary = browser_diagnostics[-1]
+                        self.assertEqual(12, summary['requests']['allowed_cross_origin'])
+                        self.assertEqual(10, len(summary['destinations']))
+                        self.assertTrue(summary['destinations_truncated'])
                     if blocked == 'probe_timeout':
                         self.assertTrue(any(entry['page_probe'] == 'unavailable' for entry in browser_diagnostics))
                     if code == 0:

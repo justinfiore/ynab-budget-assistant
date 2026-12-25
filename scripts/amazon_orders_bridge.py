@@ -738,11 +738,14 @@ def browser_auth_forms(config, session_class, origin):
             started = time.monotonic()
             page = None
             counts = dict(requests=0, completed=0, blocked_origin=0, blocked_redirect=0,
-                          http_errors=0, fetch_failures=0)
+                          http_errors=0, fetch_failures=0, allowed_cross_origin=0)
             last_status = None
+            destinations = []
+            destinations_truncated = False
 
             def diagnostic(event, inspect_page=False):
-                # Emit fixed enums, counts and booleans only. Never emit a URL,
+                # Destination metadata excludes URL paths, queries and credentials.
+                # Other fields are fixed enums, counts and booleans. Never emit a URL,
                 # exception/console text, HTML, form values or request payloads.
                 location = 'unavailable'
                 state = {}
@@ -782,11 +785,13 @@ def browser_auth_forms(config, session_class, origin):
                     challenge='js' if isinstance(self, PlaywrightJSAuthForm) else 'acic',
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     timeout_seconds=config.browser_timeout, location=location,
-                    last_status=last_status, requests=counts, page_probe=probe, page_state=state)), file=sys.stderr)
+                    last_status=last_status, requests=counts, page_probe=probe, page_state=state,
+                    destinations=destinations, destinations_truncated=destinations_truncated)), file=sys.stderr)
 
-            def allowed(url):
+            def allowed(url, same_origin=True):
                 target = urlsplit(url)
-                return (target.scheme == "https" and target.hostname == origin.hostname and
+                return (target.scheme == "https" and bool(target.hostname) and
+                        (not same_origin or target.hostname == origin.hostname) and
                         target.port in (None, 443) and target.username is None and target.password is None)
 
             if not allowed(last_response.url):
@@ -798,9 +803,29 @@ def browser_auth_forms(config, session_class, origin):
                                       "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ"}}
 
             def forward(route):
-                nonlocal last_status
+                nonlocal last_status, destinations_truncated
                 counts['requests'] += 1
-                if not allowed(route.request.url):
+                # Challenge resources may live on other HTTPS hosts. Initial and
+                # final URLs, and all requests-based credentials, remain Amazon-only.
+                permitted = allowed(route.request.url, same_origin=False)
+                target = urlsplit(route.request.url)
+                if permitted and target.hostname != origin.hostname:
+                    counts['allowed_cross_origin'] += 1
+                if not permitted or target.hostname != origin.hostname:
+                    resource = route.request.resource_type
+                    destination = dict(allowed=permitted,
+                        scheme=target.scheme if target.scheme in ('http', 'https') else 'other',
+                        hostname=target.hostname,
+                        port=target.port if target.port is not None else {'http': 80, 'https': 443}.get(target.scheme),
+                        resource_type=resource if resource in {'document', 'stylesheet', 'image', 'media', 'font',
+                            'script', 'texttrack', 'xhr', 'fetch', 'eventsource', 'websocket', 'manifest'} else 'other',
+                        navigation=route.request.is_navigation_request())
+                    if destination not in destinations:
+                        if len(destinations) < 10:
+                            destinations.append(destination)
+                        else:
+                            destinations_truncated = True
+                if not permitted:
                     counts['blocked_origin'] += 1
                     route.abort()
                     return
@@ -1211,7 +1236,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Verify package/schema without fetching account data.")
     mode.add_argument("--login", action="store_true", help="Interactive password/OTP login with the bridge's network restrictions.")
-    mode.add_argument("--browser-login", action="store_true", help="Manual login with fixed, same-origin Chromium ACIC/JS challenge handlers.")
+    mode.add_argument("--browser-login", action="store_true", help="Manual login with fixed Chromium ACIC/JS handlers and cross-host HTTPS challenge resources.")
     parser.add_argument("--fresh-login", action="store_true", help="With a login mode, skip session reuse and sign in with fresh in-memory cookies; preserve the saved file on failure.")
     args = parser.parse_args(argv)
     if args.fresh_login and not (args.login or args.browser_login):
