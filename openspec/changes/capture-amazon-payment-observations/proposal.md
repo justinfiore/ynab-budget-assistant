@@ -46,6 +46,8 @@ Build on the current checkout at `6b47ad9`, including guarded order-only categor
 
 ## Review decision
 
+On December 26, Justin confirmed that first-page coverage is sufficient for now. Continue requests-based payment retrieval and leave the Playwright payment replacement deferred. This decision does not change the existing optional browser sign-in workflow.
+
 Justin approved qualified first-page payment matching on December 25, accepting limited historical coverage while preserving row qualification and downstream financial guards. The healthy-first-page expired-cooldown recovery rule remains a separate explicit review decision. Implementing the deferred replacement requires evidence that this approach fails the agreed retrieval needs and a new approval; a single failed request or a shared sign-in problem does not automatically select Playwright.
 
 See [design.md](design.md) for contracts and rollout gates, [research.md](research.md) for all four source analyses, and [tasks.md](tasks.md) for implementation and verification work.
