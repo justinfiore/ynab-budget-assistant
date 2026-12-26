@@ -1,16 +1,16 @@
 # Requests-only implementation tasks
 
-Justin authorized implementation on a branch, pushing commits, coordinated Nextcloud deployment and production first-page trials in the [implementation thread](https://ampcode.com/threads/T-01a2a98a-d705-720d-95f6-ca74e4aa8c5e) on December 24. He subsequently explicitly authorized one manual production run and resetting the transaction/payment cooldown before that run. This one-time reset does not approve task 3.5, manual credential refresh or the separate payment-replacement proposal.
+Justin authorized implementation on a branch, pushing commits, coordinated Nextcloud deployment and production first-page trials in the [implementation thread](https://ampcode.com/threads/T-01a2a98a-d705-720d-95f6-ca74e4aa8c5e) on December 24. Later December 26 approvals cover recovery, independent order/payment cooldowns, best-effort ledger verification and cross-run evidence qualification below. Earlier deployment/run/reset approvals do not authorize another deployment, credential refresh or the deferred payment replacement.
 
 ## 1. Expose stages and define one result contract
 
 - [x] 1.1 Reconcile the effective backoff/cache specs and deployed guarded order-only behavior. Preserve requests/history retrieval, locks and accounting guards. Do not add a payment transport abstraction, browser dependency or runtime selector.
 - [x] 1.2 Add secret-safe global/order-ledger bootstrap/continuation diagnostics: method, status, layout, page/validated/rejected counts, observations before failure and terminal health/reason. Fixture-test first-page failure separately from later-page and order-ledger failure. Omit queries, tokens, cursors, order/account identifiers and bodies.
-- [x] 1.3 Upgrade bridge, preflight and caller together to one v3 envelope, separating authoritative events from observations/coverage/health. Remove obsolete v1/v2 negotiation and decoder paths; backward-compatible callers are not required. Reject mismatched versions and contradictory exit/outcome combinations.
+- [x] 1.3 Establish the coordinated result envelope separating authoritative events from observations/coverage/health, with no legacy decoder. The resilience extension in task 5.1 updates the protocol and preflight together.
 
 ## 2. Capture validated observations before later failure
 
-- [x] 2.1 Retain recognized page observations incrementally across handled continuation/schema/load failures. Exclude rows from failed responses. Keep authentication exits, arbitrary process errors, malformed/truncated output, hard timeouts and overflow non-salvageable. Reserve soft-deadline serialization time.
+- [x] 2.1 Retain recognized page observations incrementally across handled continuation/schema/load failures. Exclude failed-response rows and reserve soft-deadline serialization time. Task 5.1 extends qualified-event/order retention to handled authentication stops; arbitrary process errors, malformed/truncated output, hard timeouts and overflow remain non-salvageable.
 - [x] 2.2 Add only history/first-page capture configuration, defaulting to history. First-page mode must skip continuation, order-ledger fan-out and payment-observation-only detail backfill; unknown modes fail validation. No browser/profile configuration belongs here.
 - [x] 2.3 Preserve existing JSON/form continuation and bounds. Cover explicit empty versus unknown HTML, alert text beside valid JSON, repeated/missing cursors, overlapping/reordered pages, inclusive cutoff and page/time budgets. Do not infer exhaustion from a cap or single old row.
 - [x] 2.4 Cover asymmetric charge/refund values, pending/settled changes, all multi-order references, missing currency/date/identity, two equal refunds and malformed rows among valid ones. Preserve uncertainty instead of defaulting values or silently claiming complete coverage.
@@ -25,17 +25,29 @@ Justin authorized implementation on a branch, pushing commits, coordinated Nextc
 - [x] 3.6 Test unsupported prior/new cache versions failing closed without unsafe overwrite. Document any operator-approved disposable payment-cache rebuild/migration for deployment; do not add old-reader support or modify journals/credentials solely for compatibility.
 - [x] 3.7 Implement Justin's December 25 approval for first-page matching: emit the history-mode event structure, retain partial coverage and false ledger completeness, cache qualified events, and test decoder-to-service-to-cache-to-matcher behavior with pending-event rejection. Preserve cooldown recovery policy and all downstream accounting/ownership guards.
 
-Task 3.5 is implemented under the December 26 approval. First-page selection makes zero calls during active cooldown; only healthy live captures clear expired state. Dry-run, schema/transport/auth failures and cache replay leave it unchanged; a named later load failure extends it. No disposable cache removal or migration is approved or performed by this implementation.
+Task 3.5 established first-page recovery under the December 26 approval. Task 5.2 extends this to independent source progress and explicitly distinguishes global failures after success from optional ledger failures. No disposable cache removal or migration is approved by this implementation.
 
 ## 4. Verify requests and decide whether replacement is needed
 
 - [x] 4.1 Run documented build/unit/integration and bridge fixture suites without live credentials. Cover public enrichment outcomes and the order-backed branch, not just parsing. Strictly validate the proposal with dependency order accounted for.
-- [x] 4.2 Document capture scope, partial-data limits, coordinated protocol/cache upgrade, rollback and the pending recovery decision in example configuration and `AMAZON.md`. Make clear that no alternate payment fetcher is installed or selectable.
+- [x] 4.2 Document capture scope, partial-data limits, coordinated protocol/cache upgrade, rollback and approved recovery policy in example configuration and `AMAZON.md`. Make clear that no alternate payment fetcher is installed or selectable.
 - [x] 4.3 Obtain explicit approval for a bounded instrumented requests trial after cooldown permits it. Hash protected state, space acquisition attempts at least 30 seconds apart and stop on authentication/challenge/load errors. No new request, credential refresh, cooldown reset or updater run is implied by this task list.
 - [x] 4.4 Record bootstrap rows/quality before attempting continuation/order stages within the approved scope. Report the observed success/failure stages and coverage across the agreed trial scope; distinguish first-page failure, later loss and authentication problems. Do not infer reliability from one successful page or claim the historical cause from synthetic fixtures.
 - [x] 4.5 Justin confirmed on December 26 that first-page coverage is sufficient to keep requests-based payment retrieval for now. Leave `replace-amazon-payment-retrieval` deferred; any future replacement requires separate approval. This decision does not approve task 3.5 or further deployment/configuration/service actions.
 
 Tasks 4.3 and 4.4 cover the authorized trials below. After the later approved login and parser fixes, the December 26 manual first-page run retrieved 20 rows, qualified 19 payments, retained one pending observation and rejected zero rows. One payment-backed YNAB category/memo update was verified. This establishes successful first-page retrieval and matching, not full-history coverage or durable authentication. The earlier December 24 POST failure remains unexplained. No replacement is activated.
+
+## 5. Accumulate qualified evidence across independent failures
+
+- [x] 5.1 Retain individually qualified orders and payment events across later global, order-detail, ledger, authentication/challenge/rate-limit failures in a coordinated bounded envelope. Stop relevant requests, preserve failure classification and reject malformed/unrecognized process output.
+- [x] 5.2 Persist and honor independent order/payment cooldowns. Preserve existing payment state. Reset from recognized live progress, start fresh count one after later named global load failure, and never create/extend payment cooldown for ledger failure. Verify independent source execution, skipped-source behavior, unsafe locks and dry-run immutability.
+- [x] 5.3 Make ledger verification best-effort after global pagination; stop remaining ledgers at their first failure while preserving qualified facts and truthful coverage.
+- [x] 5.4 Permit independently captured unexpired order/payment evidence to use existing order-backed allocation without a same-run ledger marker. Public-boundary tests cover both acquisition sequences and delayed bank arrival, plus conflict, pending, duplicate, expiry and human-edit controls; the prior cache gate fails the positive regressions.
+- [x] 5.5 Log source/stage/status/cause/retained progress and explicit cooldown skip/reset/increment/unchanged decisions without private response content. Update operational documentation and effective OpenSpec deltas, validate in a disposable dependency-composed tree, and run combined offline suites.
+
+Offline verification covers 705 unit cases, 292 integration cases and 56 Python bridge tests. Nine synthetic bridge/caller cases cover approved, pending-only, recognized empty, rejected, later global load/auth/rate-limit failure, completed-ledger retention and later order authentication failure. The cross-run allocation regression fails the previous cache gate while its negative controls pass. OpenSpec validation composes dependencies only in a disposable tree; the real changes remain unarchived.
+
+Justin subsequently approved deployment of these changes, increasing deployed cache retention to 30 days, and one manual run. Keep first-page mode, the enabled schedule, existing cooldown state and local logging policy unchanged. A separate history-mode trial or cooldown reset is not included in that approval.
 
 ## Production trial, December 24, 2026
 
@@ -56,7 +68,7 @@ Justin authorized finer diagnostics, deployment, another controlled first-page t
 - At 20:34:22 UTC, one isolated GET using existing cookies returned HTTP 302 with a sign-in redirect target. Redirect following was disabled; no sign-in request, parser replay, credential refresh, updater call or state change occurred. This establishes a current payment authentication requirement, not the exact cause of the prior POST response or superiority of GET.
 - Further live acquisition stopped at the authentication gate. A regression fix now recognizes sign-in routes throughout payment response redirect history, so a later HTTP-200 page cannot conceal that evidence. It preserves exit 3/no new stdout, cooldown and financial guards. Successful retrieval still requires an explicitly authorized session refresh and another controlled trial; neither a transport replacement nor a reset follows from these findings.
 
-## Offline verification
+## Offline verification at the December 24 revision
 
 - `.agents/scripts/build.sh --offline` and `.agents/scripts/run-tests.sh --offline` passed with Java 25 and the checked-in Gradle wrapper.
 - The pinned `requirements-amazon-orders.txt` environment passed all 36 bridge fixture tests and package compatibility checks. Preflight reports schema 3 and amazon-orders 6.0.0 without constructing a session. Sign-in redirect regression fixtures fail on the preceding code while lookalike paths and query-string mentions remain negative controls.

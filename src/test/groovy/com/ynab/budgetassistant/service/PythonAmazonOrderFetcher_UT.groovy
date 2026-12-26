@@ -158,7 +158,11 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         mutate | suffix | exit
         ({ it.schema_version = 1 }) | '' | 0
         ({ it.schema_version = 2 }) | '' | 0
-        ({ it.schema_version = 4 }) | '' | 0
+        ({ it.schema_version = 3 }) | '' | 0
+        ({ it.remove('acquisition') }) | '' | 0
+        ({ it.acquisition.payments.stage = 'private-unknown' }) | '' | 0
+        ({ it.acquisition.payments.failure = 'authentication' }) | '' | 0
+        ({ it.acquisition.payments.stage = 'not_requested' }) | '' | 0
         ({ it.remove('payment_capture') }) | '' | 0
         ({ it.payment_capture.health = 'load_failed' }) | '' | 0
         ({ it.payment_capture.page_count = 0 }) | '' | 0
@@ -184,6 +188,27 @@ class PythonAmazonOrderFetcher_UT extends Specification {
 
         expect:
         new PythonAmazonOrderFetcher(config).mapEnvelope(new ObjectMapper().writeValueAsString(root)).empty
+    }
+
+    def 'only partial ledger retrieval may retain an individually completed ledger'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = true
+        config.amazonPaymentCaptureMode = mode
+        Map row = BridgeFixture.observation(stop_reason:reason)
+        Map capture = BridgeFixture.envelope().payment_capture + [mode:mode,health:health,coverage:'partial',
+            terminal_stage:stage,page_count:1,validated_rows:1,stop_reason:reason,observed_start:row.date,observed_end:row.date]
+        String payload = BridgeFixture.json(outcomes:[orders:'success',payments:'partial'],payment_capture:capture,
+            payment_observations:[row],orders:[[order_number:row.order_ids[0],order_placed_date:row.date,grand_total:10,
+                financial_evidence:[payments_complete:true]]])
+
+        expect:
+        new PythonAmazonOrderFetcher(config).mapEnvelope(payload).size() == (accepted ? 1 : 0)
+
+        where:
+        mode | stage | health | reason | accepted
+        'first_page' | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | false
+        'history' | 'global_continuation' | 'unavailable' | 'schema_failure' | false
+        'history' | 'order_ledger_bootstrap' | 'unavailable' | 'schema_failure' | true
     }
 
     def 'failure logs omit upstream credential diagnostics'() {
@@ -297,6 +322,74 @@ class PythonAmazonOrderFetcher_UT extends Specification {
 
         cleanup:
         logger.detachAppender(appender)
+    }
+
+    def 'order failure diagnostics expose status and prior progress without arbitrary content'() {
+        given:
+        Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
+        def appender = new ListAppender()
+        appender.start()
+        logger.addAppender(appender)
+        Map diagnostic = [operation:'order_failure',stage:'order_detail',reason:'rate_limited',
+            error_kind:'HTTPError',status:429,prior_success:true]
+        String stderr = [diagnostic, diagnostic + [stage:'private-stage'], diagnostic + [reason:'private-reason'],
+            diagnostic + [error_kind:'private-error'], diagnostic + [status:'private-status'],
+            diagnostic + [prior_success:'private-progress'], diagnostic + [body:'private-body']].collect {
+            new ObjectMapper().writeValueAsString(it)
+        }.join('\n')
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
+
+        when:
+        new PythonAmazonOrderFetcher(config,runner).fetchOutcomes()
+
+        then:
+        appender.list*.formattedMessage.count {
+            it == 'Amazon order acquisition failed: stage=order_detail reason=rate_limited error=HTTPError status=429 prior_success=true'
+        } == 1
+        !appender.list*.formattedMessage.join('\n').contains('private-')
+
+        cleanup:
+        logger.detachAppender(appender)
+    }
+
+    def 'v4 retains independent order and payment authority after later scoped failures'() {
+        given:
+        config.amazonTransactionEvidenceEnabled = true
+        Map observation = BridgeFixture.observation(stop_reason:reason)
+        Map event = [key:'retained', order_id:observation.order_ids[0], signed_cents:observation.signed_cents,
+            currency:'USD', payment_identity:observation.payment_identity, date:observation.date, complete:true, source:'python']
+        Map capture = BridgeFixture.envelope().payment_capture + [health:health, page_count:1, validated_rows:1,
+            coverage:'partial', terminal_stage:stage == 'ledger' ? 'order_ledger_bootstrap' : 'global_continuation',
+            stop_reason:reason, observed_start:observation.date, observed_end:observation.date]
+        Map root = BridgeFixture.envelope(outcomes:[orders:'partial',payments:'partial'], payment_capture:capture,
+            payment_observations:[observation],
+            acquisition:[orders:[successful:true,failure:'source_failure',stage:'order_detail'],
+                payments:[successful:true,failure:failure,stage:stage]],
+            orders:[[order_number:event.order_id,order_placed_date:'2026-12-01',grand_total:10,
+                financial_evidence:[purchase_eligible:true,payments_complete:false],payment_events:[event]]])
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(exit ? ProcessResult.Status.NON_ZERO_EXIT : ProcessResult.Status.SUCCESS,
+            exit, new ObjectMapper().writeValueAsString(root), '') }
+        def fetcher = new PythonAmazonOrderFetcher(config, runner)
+
+        when:
+        def result = fetcher.fetchOutcomes()
+
+        then:
+        result.ordersStatus == 'partial'
+        result.paymentsUsable
+        result.records[0].financialEvidence.purchase_eligible
+        result.records[0].paymentEvents == [event]
+        !result.capture.order_ledgers_complete
+        fetcher.loginRequired == (failure == 'authentication')
+        result.acquisition.payments.successful
+
+        where:
+        stage | failure | health | reason | exit
+        'global' | 'load_failure' | 'load_failed' | 'load_failure' | 4
+        'ledger' | 'load_failure' | 'load_failed' | 'load_failure' | 0
+        'global' | 'authentication' | 'auth_required' | 'authentication' | 0
+        'ledger' | 'authentication' | 'auth_required' | 'authentication' | 0
+        'global' | 'rate_limited' | 'unavailable' | 'transport_failure' | 0
     }
 
     private static String resource(String name) { PythonAmazonOrderFetcher_UT.getResource('/python/' + name + '.json').text }

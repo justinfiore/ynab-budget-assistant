@@ -5,44 +5,50 @@ and login notices while Walmart and Sheetz continue with their own settings.
 Amazon is enabled by default. Keep the Amazon configuration, session and journal
 in place so it can be resumed by setting `enabled: true` after a cooldown.
 
-## Automatic transaction-load cooldown
+## Independent order and payment cooldowns
 
 If an existing transactions request returns HTTP 200 with the exact alerts
 "Oops. Something went wrong." and "We encountered an error. Please refresh your page."
 and no transaction form or JSON, the bridge repeats the request once. If that
-page persists, it exits with `transaction_load_failure` (code 4), retains any
-independently qualified orders, and pauses live Amazon retrieval only. This is distinct from login-required
-(code 3), an empty qualified ledger, and other retrieval errors. It does not
+page persists on global payment retrieval, it reports `transaction_load_failure`,
+retains earlier independently qualified facts, and updates payment cooldown.
+A per-order ledger failure instead ends remaining best-effort ledger verification
+without creating or extending cooldown. This is distinct from authentication,
+an empty qualified result, and other retrieval errors. It does not
 confirm account throttling and adds no Wallet request or recovery probe.
 
 The automatic schedule is 1, 2, 4, 8, 16, 32, then 48 hours. Optional
 `retailers.amazon.transaction_load_backoff.max_hours` sets a positive whole-hour
-cap; omission defaults to 48. Schema version remains 2. An owner-only atomic
-sidecar at `<journal_file>.load-cooldown` stores the consecutive count and UTC
-start/expiry separately from enrichment intent, so hourly process restarts honor
-the pause. An unsafe or unsupported sidecar pauses Amazon without rewriting it.
-An owner-only `<journal_file>.load-cooldown.lock` serializes Amazon retrieval and
-its cooldown update; an overlapping run skips Amazon while other retailers continue.
-Logs report the failure class, count, expiry and resumed-fetch outcome without
-page bodies or account details.
+cap; omission defaults to 48. Owner-only atomic sidecars store separate failure
+histories: `<journal_file>.load-cooldown` for Payments and
+`<journal_file>.orders-load-cooldown` for orders. The existing payment sidecar keeps
+its count and expiry on upgrade. Protected locks serialize retrieval and updates;
+unsafe state or lock contention fails closed without rewriting protected files.
 
-During cooldown, Amazon login, orders, CSV, transaction evidence, refund email
-and login notices are skipped. Enabled retrieval caches can still supply enrichment.
-Walmart and Sheetz follow their own settings. At expiry the normal fetch resumes
-once: a qualified successful requested payments outcome clears the sidecar,
-including a qualified empty ledger. An orders-only fetch does not clear it.
-The same failure doubles the next wait from that fetch's start up to the cap.
-Dry-run obeys an active cooldown: it skips Amazon contact, previews usable cached
-evidence and logs the expiry. With no active cooldown, including after expiry, dry-run fetches and
-previews Amazon normally. It never creates, extends or clears the sidecar,
-whether the fetch succeeds or encounters a transaction-load failure.
+An active payment cooldown skips payment requests, not order retrieval. An active
+order cooldown skips order list/detail requests, including payment-driven backfill,
+not payment retrieval. Both sources can use compatible unexpired cached facts.
+Walmart and Sheetz remain independent. Manual `enabled: false` still pauses all
+Amazon retrieval and enrichment; cooldown never changes that setting.
 
-This timer never changes `retailers.amazon.enabled`. The operator's manual
-`enabled: false` pause remains authoritative, including the protected Nextcloud
-cooldown through **2026-12-15 13:40:14 UTC**. Do not re-enable Amazon before that
-boundary and a separately authorized manual browser test. Reaching that timestamp
-or installing this feature never re-enables Amazon. Do not clear cooldown or the
-enrichment journal to force recovery. Fixture tests do not contact Amazon.
+A recognized live payment page with qualified data or an explicitly empty result
+resets prior payment failure history. A subsequent named global load failure starts
+a fresh count-one cooldown; without qualifying progress, the failure increments
+the previous count. Ledger failure never increments it. HTTP 200 alone, unknown
+HTML, pending-only or all-rejected rows, orders-only success and cache replay do
+not establish payment recovery. Successful live order pages or details reset order
+failure history; a later order retrieval failure starts count one again. Order
+retrieval failures other than authentication or rate limiting increment only order
+cooldown. Fatal process/protocol failures cannot supply trusted recovery metadata
+and leave both cooldowns unchanged. Order cooldown also gates configured email,
+CSV and supplemental refund-email sources; their caches remain usable.
+Authentication, CAPTCHA and rate limits stop further requests but are not relabeled
+as the named refresh-required failure. Earlier qualified facts remain usable.
+
+Dry-run obeys each source's cooldown, previews otherwise permitted live/cached
+evidence, and never creates, extends or clears either sidecar. Do not delete a
+cooldown or the enrichment journal to force recovery. Fixture tests use no Amazon
+account. No implementation or configuration change authorizes a live trial.
 
 ## Disposable retrieval caches
 
@@ -108,8 +114,9 @@ non-dry-run pass, including failures or automatic cooldown. Manual pause and
 dry-run leave the files untouched. Shortening retention applies on the next read.
 
 Successful live observations take precedence without deleting unexpired omitted
-history. Orders and payments can fail independently; a failed part does not
-refresh its records. A successful empty payments response can clear cooldown
+history. Orders and payments can fail independently; qualified records obtained
+before a later handled failure can still refresh their own cache. Failed responses
+add no records. A successful empty payments response can clear cooldown
 without erasing retained history. Cache replay never clears or extends cooldown.
 Unsafe health state or an unavailable retrieval lock blocks all Amazon work;
 an unsafe cache makes only that file unavailable and is not overwritten.
@@ -117,19 +124,23 @@ an unsafe cache makes only that file unavailable and is not overwritten.
 Mixed retrieval times do not establish a complete ledger. The payment document
 retains a coverage record identifying its order facts and every required payment
 group. Replay restores payment completeness only when the matching observations,
-scope, fingerprints and all members survive without contradictions. When payment
-evidence is enabled, missing or changed constituents block purchase allocation
-even on the order-backed path; independently eligible memo or linked-uncategorized
-work can continue. With payment evidence explicitly disabled, complete retained
-order facts can still use the existing independently qualified order-only path.
+scope, fingerprints and all members survive without contradictions. Independently
+qualified order facts can instead reconcile a payment using the same order-backed
+rules regardless of retrieval mode or timestamp. A missing complete-ledger marker
+alone does not block that route. Exact amount/account/date, reconciled item costs,
+purchase scope, gift/reward restrictions and duplicate/conflict guards still apply.
+Unknown or contradictory facts cannot be combined to manufacture completeness.
+When allocation evidence is insufficient, a qualified association may still support
+a memo without a category/split. Order-only matching remains independently guarded.
 Refund notices preserve source occurrence identity and multiplicity, and ambiguous
 equal-value credits stay ambiguous. Cancellations suppress retained purchase facts
 and preserve negative payment occurrences as competitors.
 
 When order traversal fails, a payment marked `order_traversal_failed` can regain
 purchase scope only from compatible unexpired order facts that positively establish
-eligibility within the current lookback. This does not restore item-allocation
-completeness. Replay reevaluates the current lookback, so purchase authorization
+eligibility within the current lookback. This does not restore ledger completeness;
+item allocation must qualify separately from the actual retained order facts.
+Replay reevaluates the current lookback, so purchase authorization
 does not survive beyond that window just because retention is longer. Historical
 refund payments also remain competitors. Historical, cancelled, excluded and
 unknown orders stay competitors. A retained charge whose original purchase facts
@@ -163,15 +174,17 @@ cooldown and live-plus-cache evidence otherwise, without changing cache, cooldow
 journal or YNAB data. Existing dry-run previews themselves contain private
 transaction details and must be reviewed before sharing.
 
-The application and Python bridge use one **schema-v3 contract**, including preflight.
+The application and Python bridge use one **schema-v4 contract**, including preflight.
 It separates orders, cancellations, authoritative payment events, `payment_observations`
-and `payment_capture`. Payment outcomes are `success`, `partial`, `failed` or
-`not_requested`; capture health and coverage are independent. There is no v1/v2
-negotiation or legacy decoder. Only a validated bounded envelope on exit 0 or the
-named exit 4 contributes new facts. Exit 3, other exits, hard timeouts, output overflow
-and malformed/truncated output invalidate all new stdout. Nonfatal order failure
-can finish the enabled payment phase in the same session; a recognized load
-failure stops further requests. The one-refresh, request/output bounds and
+and `payment_capture`, plus source acquisition progress and failure metadata.
+Partial source outcomes do not remove individually qualified earlier facts.
+There is no legacy decoder: deploy caller and bridge together. Only complete,
+validated bounded results from explicitly handled acquisition outcomes contribute
+new facts. Hard timeouts, arbitrary process failures, output overflow and malformed
+or truncated output invalidate new stdout. Authentication/challenge/throttle stops
+can retain earlier evidence without continuing requests or claiming the session
+is still healthy. A non-authentication order failure may leave payment retrieval
+available independently. The one-refresh, request/output bounds and
 no-probe/no-Wallet restrictions remain unchanged. Email parse failures and invalid
 CSV rows cannot certify that source as a complete successful retrieval.
 Regular purchase emails need a valid explicit `Ordered on …` placed date to
@@ -189,7 +202,9 @@ same session. No alternate payment fetcher is installed or selectable by this ch
 Existing optional manual browser login is not a payment collector or fallback.
 
 `history` preserves form and JSON continuation, inclusive date bounds, the 20-page
-per-history limit and 200-detail budget. `first_page` reads only the global payments
+per-history limit and 200-detail budget. After global pagination, per-order ledgers
+are best-effort: the first ledger failure stops remaining ledgers without discarding
+earlier evidence or starting/extending payment cooldown. `first_page` reads only the global payments
 bootstrap, skipping payment continuation, order-ledger fan-out and payment-driven
 old-order detail backfill. Independent order retrieval still runs. A recognized
 first page reports partial capture even when explicit terminal data proves global
@@ -209,12 +224,12 @@ Observations cannot create memo associations, clear categories, allocate refunds
 create splits, including through the order-backed path. They can corroborate an
 independently qualified match or veto conflicting writes and ledger coverage. Existing
 complete-history and guarded order-only matching still require their own evidence.
-Healthy intentional first-page captures emit qualified Approved rows in the same
-`orders[].payment_events` structure as history mode. These events can enter matching
-and the existing payment cache, while the payment outcome stays `partial` and
-`payments_complete` and `order_ledgers_complete` remain false. Each qualified event
-must agree with an unambiguous non-pending observation. Duplicates and failed captures
-cannot gain matching authority. Purchase scope, account/amount/date matching,
+Qualified Approved rows from successful responses use the same
+`orders[].payment_events` structure for first-page and history modes, including
+after a later handled failure. These events can enter matching and the payment
+cache without claiming complete capture or unverified order ledgers. Each partial
+qualified event must agree with an unambiguous non-pending observation. Duplicates
+and data from failed responses cannot gain matching authority. Purchase scope, account/amount/date matching,
 allocation, conflict, ownership and fresh-parent guards still apply. First-page
 events never create a complete-ledger cache marker or infer absence of older payments.
 Private dry-run previews include observation facts; production diagnostics contain
@@ -226,31 +241,34 @@ generic `AmazonAuthError` also represents unknown payment layouts, not just auth
 No exception messages, URLs, queries, tokens, cursors, identifiers, raw pages or purchase
 details enter these logs. Diagnostic inspection adds no requests.
 An observed payment redirect through the configured sign-in route requires login even
-if its final response is HTTP 200. The bridge reports `auth_required` and accepts no new
-stdout in this case; it does not retry, refresh credentials or clear cooldown.
+if its final response is HTTP 200. The bridge reports `auth_required` and stops
+requests without retrying login. Qualified earlier responses remain usable; the
+sign-in response itself does not qualify. Source progress logs distinguish earlier
+recovery from the later failure and state the cooldown decision explicitly.
 
-**Healthy live first-page retrieval clears expired cooldown and resets the failure count.**
-This includes recognized empty results without claiming complete historical coverage.
-A later named load failure extends backoff despite earlier observations. Active cooldown, manual
-pause and unsafe locks still prevent every Amazon request; selecting `first_page`
-does not bypass those gates. Authentication/schema/transport failures and cache replay
-cannot clear cooldown either.
+**Live successful pages reset failure history, not coverage.** A later named global
+load failure starts a new count-one cooldown; a ledger failure does not. Active
+cooldown still prevents requests for that source. Manual pause and unsafe locks
+remain stronger gates; selecting `first_page` bypasses neither. Cache replay cannot
+reset any cooldown.
 
-Deploy the v3 caller and bridge together under the deployment's updater lock, since
+Deploy the v4 caller and bridge together under the deployment's updater lock, since
 a configured bridge can point directly into the source checkout. Payment caches use
 version 2; order caches remain version 1. Prior/newer payment formats are unavailable
 and are not silently overwritten. If an incompatible disposable payment cache exists,
 obtain operator approval for its removal or migration before expecting persistence.
 Do not change journals, order caches, credentials or cooldown for compatibility.
-Rollback must restore the caller and bridge together; the old reader rejects the v2
-payment cache, which also needs an approved disposable-cache rebuild if replay is wanted.
+Rollback must restore the caller and bridge together. The existing payment cooldown
+and new order cooldown are not disposable caches. Do not remove them during rollback;
+the older application will not enforce the new order-specific policy.
 
 Live trials require deployment authorization and an expired cooldown. Record protected
 state hashes, space acquisitions at least 30 seconds apart, and stop on authentication,
 challenge or load errors. Report bootstrap quality and terminal stage before expanding
-to continuation or order ledgers. One successful page does not establish reliability;
-no captured production failure sequence currently proves first-page success followed
-by later loss. Keep `replace-amazon-payment-retrieval` deferred unless separate evidence
+to continuation or order ledgers. One successful page does not establish reliability.
+The December 26 history trial parsed 80 global rows before an order-ledger failure;
+the December 24 bootstrap failures had no accepted pages and remain distinct.
+Keep `replace-amazon-payment-retrieval` deferred unless separate evidence
 and approval activate it.
 
 Amazon defaults to `retailers.amazon.enrichment: memo_only`. This updates summaries and

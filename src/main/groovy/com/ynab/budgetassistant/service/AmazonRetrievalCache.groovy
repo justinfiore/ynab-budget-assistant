@@ -35,7 +35,7 @@ class AmazonRetrievalCache {
             { key, record -> AmazonCacheRecords.validatePaymentRecord(key, record) }, 2)
     }
 
-    /** Sources in liveOrders have qualified success; missing sources did not succeed. */
+    /** Sources in liveOrders contain qualified facts, even when later acquisition failed. */
     List<AmazonOrder> assemble(Map<String, List<AmazonOrder>> liveOrders, List<Map> liveEvents,
                                boolean paymentsSucceeded, Map<String, String> cancellations,
                                Set<String> enabledSources, boolean bothPythonPartsSucceeded,
@@ -206,8 +206,8 @@ class AmazonRetrievalCache {
             else assembled << new AmazonOrder(orderId:id, paymentEvents:copies)
         }
         if (observations) assembled << new AmazonOrder(paymentObservations:observations)
-        LOG.info('Amazon cache assembly: live_orders={} retained_order_records={} live_payments={} retained_payment_records={} payments_status={}',
-            liveOrders.values().sum { it.size() } ?: 0, retainedOrders.size(), liveEvents.size(), eventRecords.size(), paymentsSucceeded ? 'success' : 'unavailable')
+        LOG.info('Amazon cache assembly: live_orders={} retained_order_records={} live_payments={} retained_payment_records={} live_payments_usable={}',
+            liveOrders.values().sum { it.size() } ?: 0, retainedOrders.size(), liveEvents.size(), eventRecords.size(), paymentsSucceeded)
         assembled
     }
 

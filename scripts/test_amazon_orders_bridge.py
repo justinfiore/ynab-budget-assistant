@@ -46,7 +46,7 @@ class Item:
 
 
 class BridgeTests(unittest.TestCase):
-    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False, detail_error_after=None, payment_session=None):
+    def run_bridge(self, history_by_year=None, arguments=(), session_error=None, history_error=None, household_orders=(), challenge=False, detail_error_after=None, payment_session=None, detail_error=None):
         calls = []
         self.details = []
         root = types.ModuleType("amazonorders")
@@ -89,16 +89,16 @@ class BridgeTests(unittest.TestCase):
             def authenticated_history(**filters):
                 if not amazon_session.is_authenticated:
                     raise RuntimeError("Call AmazonSession.login() to authenticate first.")
-                return history(**filters)
+                return types.SimpleNamespace(cursor=None, items=history(**{k: v for k, v in filters.items() if k not in ('limit', 'cursor')}))
             def details(parsed, **kwargs):
                 self.details.append(parsed.order_number)
                 if len(self.details) == detail_error_after:
-                    raise RuntimeError('fixture detail failure')
+                    raise detail_error or RuntimeError('fixture detail failure')
                 return parsed
             def old_details(number):
                 self.details.append(number)
                 return Order(number, dt.date.today() - dt.timedelta(days=500), 65)
-            return types.SimpleNamespace(get_orders=authenticated_history, _build_order=details, get_order=old_details)
+            return types.SimpleNamespace(get_orders_page=authenticated_history, _build_order=details, get_order=old_details)
 
         orders.AmazonOrders = order_client
         output, errors = io.StringIO(), io.StringIO()
@@ -127,7 +127,8 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(3, code)
                 self.assertEqual('', output)
                 self.assertEqual(dict(operation='authentication_required', stage=stage, trigger=trigger),
-                                 json.loads(errors.splitlines()[0]))
+                                 next(json.loads(line) for line in errors.splitlines() if line.startswith('{')
+                                      and json.loads(line).get('operation') == 'authentication_required'))
                 self.assertNotIn('private-', errors)
                 self.assertNotIn('sensitive challenge data', errors)
 
@@ -191,7 +192,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(["kept", "after-invalid"], [record["order_number"] for record in json.loads(output)["orders"]])
         code, output, errors, _ = self.run_bridge({today.year: []})
         self.assertEqual((0, ""), (code, errors))
-        self.assertEqual(3, json.loads(output)['schema_version'])
+        self.assertEqual(4, json.loads(output)['schema_version'])
         self.assertEqual([], json.loads(output)['orders'])
 
     def test_authentication_challenge_fails_without_prompting_or_stdout(self):
@@ -259,7 +260,7 @@ class BridgeTests(unittest.TestCase):
         refund_id = '113-9999999-9999999'
         event = {'key': 'refund', 'order_id': refund_id, 'date': str(today), 'signed_cents': 100,
                  'payment_identity': 'python:visa:1234', 'currency': 'USD', 'complete': True, 'source': 'python'}
-        for count, fail_after, expected_code, expected_calls in [(201, None, 1, 200), (200, 200, 1, 200), (199, None, 0, 200)]:
+        for count, fail_after, expected_code, expected_calls in [(201, None, 0, 200), (200, 200, 0, 200), (199, None, 0, 200)]:
             with self.subTest(count=count, fail_after=fail_after):
                 history = {today.year: [Order(f'113-{i:07d}-0000000', today, 1) for i in range(count)]}
                 with patch.object(bridge, 'payment_history', side_effect=lambda session, days, order_id=None: [] if order_id else [event]):
@@ -408,7 +409,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual("", errors)
         self.assertEqual([], calls)
         payload = json.loads(output)
-        self.assertEqual(3, payload["schema_version"])
+        self.assertEqual(4, payload["schema_version"])
         self.assertEqual("6.0.4", payload["package_version"])
 
     def test_import_session_and_upstream_failures_are_stderr_only(self):
@@ -1685,11 +1686,12 @@ class BridgeTests(unittest.TestCase):
                     code, output, errors, _ = self.run_bridge(
                         {today.year: [Order(number, today, 65), Order("114-1111111-2222222", today, 10)]},
                         ["--transaction-evidence"])
-                self.assertEqual(4, code)
+                self.assertEqual(0 if failing_history else 4, code)
                 self.assertNotEqual(bridge.LOGIN_REQUIRED_EXIT_CODE, code)
                 self.assertEqual('failed', json.loads(output)['outcomes']['payments'])
                 self.assertTrue(all(not r['payment_events'] for r in json.loads(output)['orders']))
-                self.assertIn("Amazon transaction_load_failure; transactions did not load after one refresh\n", errors)
+                if not failing_history:
+                    self.assertIn("Amazon transaction_load_failure; transactions did not load after one refresh\n", errors)
                 self.assertEqual([number, "114-1111111-2222222"], self.details)
                 failed_url = config.constants.TRANSACTION_HISTORY_URL + ("?transactionTag=" + number if failing_history else "")
                 expected_urls = ([config.constants.TRANSACTION_HISTORY_URL] if failing_history else []) + [failed_url] * 2
@@ -1770,7 +1772,7 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(0, code)
                 records = {r["order_number"]: r for r in json.loads(output)["orders"]}
                 self.assertEqual([current], self.details)  # No historical purchase-detail backfill.
-                if mode in ('global_failure', 'detail_failure'):
+                if mode == 'global_failure':
                     self.assertEqual([], records[current]['payment_events'])
                     self.assertFalse(records[current]['financial_evidence']['payments_complete'])
                     continue
@@ -1991,7 +1993,7 @@ class BridgeTests(unittest.TestCase):
             ('global_bootstrap',[alert,alert],4,0,'load_failure'),
             ('global_continuation',[self.payment_page([self.payment_row()],True,'cursor'), ValueError('private body')],0,1,'schema_failure'),
             ('global_continuation',[self.payment_page([self.payment_row()],True,'cursor'), ConnectionError('private body')],0,1,'transport_failure'),
-            ('order_ledger_bootstrap',[self.payment_page([self.payment_row()]),alert,alert],4,1,'load_failure'),
+            ('order_ledger_bootstrap',[self.payment_page([self.payment_row()]),alert,alert],0,1,'load_failure'),
             ('order_ledger_continuation',[self.payment_page([self.payment_row()]), self.payment_page([self.payment_row()],True,'cursor'), ValueError('private body')],0,1,'schema_failure')]:
             with self.subTest(stage=stage):
                 session,calls = self.payment_session(responses)
@@ -2003,12 +2005,15 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(stage,root['payment_capture']['terminal_stage'])
                 self.assertEqual(reason,root['payment_capture']['stop_reason'])
                 self.assertNotEqual('loaded',root['payment_capture']['health'])
-                self.assertTrue(all(not r['payment_events'] and not r['financial_evidence']['payments_complete'] for r in root['orders']))
+                self.assertTrue(all(not r['financial_evidence']['payments_complete'] for r in root['orders']))
+                self.assertEqual(expected_rows, len([e for r in root['orders'] for e in r['payment_events']]))
                 self.assertNotIn('private body',diagnostics)
                 self.assertEqual(len(responses),len(calls))
         session,calls = self.payment_session([self.payment_page([self.payment_row()],True,'cursor'),bridge.LoginRequired()])
         code,output,diagnostics,_ = self.run_bridge(arguments=['--transaction-evidence'],payment_session=session)
-        self.assertEqual((3,''),(code,output))
+        self.assertEqual(0, code)
+        self.assertEqual('partial', json.loads(output)['outcomes']['payments'])
+        self.assertTrue(json.loads(output)['orders'][0]['payment_events'][0]['complete'])
         self.assertIn('"health":"auth_required"', diagnostics)
 
     @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
@@ -2057,6 +2062,141 @@ class BridgeTests(unittest.TestCase):
         with patch("importlib.metadata.version", side_effect=versions.__getitem__), redirect_stdout(output), redirect_stderr(errors):
             code = bridge.main(["--config-path", "unused.yml", "--preflight"])
         self.assertEqual((1, ""), (code, output.getvalue()))
+
+    def test_v4_order_details_survive_later_failure_and_auth_stops_payments(self):
+        today = dt.date.today()
+        first, second = '113-8849250-2919462', '114-1111111-2222222'
+        for error, stop in [(RuntimeError('private failure'), False),
+                            (bridge.LoginRequired('Amazon CAPTCHA challenge'), True), (RedirectError('private redirect'), True)]:
+            with self.subTest(error=type(error).__name__), patch.object(bridge, 'payment_history', return_value=[]) as payments:
+                code, output, stderr, _ = self.run_bridge({today.year: [Order(first, today, 10), Order(second, today, 20)]},
+                    ['--transaction-evidence'], detail_error_after=2, detail_error=error)
+                root = json.loads(output)
+                self.assertEqual(0, code)
+                self.assertEqual('partial', root['outcomes']['orders'])
+                self.assertEqual([first], [r['order_number'] for r in root['orders']])
+                self.assertTrue(root['orders'][0]['financial_evidence']['purchase_eligible'])
+                self.assertTrue(root['acquisition']['orders']['successful'])
+                self.assertEqual('order_detail', root['acquisition']['orders']['stage'])
+                self.assertEqual(0 if stop else 2, payments.call_count)
+                self.assertNotIn('private', stderr + output)
+                diagnostics = [json.loads(line) for line in stderr.splitlines() if line.startswith('{')]
+                self.assertEqual('order_failure', diagnostics[0]['operation'])
+                self.assertEqual('order_detail', diagnostics[0]['stage'])
+                self.assertTrue(diagnostics[0]['prior_success'])
+                if isinstance(error, bridge.LoginRequired):
+                    self.assertEqual('captcha', diagnostics[-1]['trigger'])
+
+    def test_v4_paged_order_api_exposes_prior_page_before_later_exception(self):
+        capture = bridge.PaymentCapture(30)
+        client = types.SimpleNamespace(get_orders_page=MagicMock(side_effect=[
+            types.SimpleNamespace(items=['first'], cursor={'start_index': 1}), RuntimeError('private')]))
+        pages = bridge.order_summaries(client, dt.date.today().year, True, capture)
+        self.assertEqual('first', next(pages))
+        with self.assertRaises(RuntimeError):
+            next(pages)
+        self.assertTrue(capture.acquisition['orders']['successful'])
+        self.assertEqual(1, client.get_orders_page.call_args.kwargs['limit'])
+        self.assertEqual({'start_index': 1}, client.get_orders_page.call_args.kwargs['cursor'])
+
+    def test_v4_skipped_orders_never_backfill_and_payments_remain_rehabilitatable(self):
+        session, calls = self.payment_session([self.payment_page([self.payment_row()])])
+        code, output, _, order_calls = self.run_bridge(arguments=['--transaction-evidence', '--skip-orders'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual([], order_calls)
+        self.assertEqual([], self.details)
+        self.assertEqual(1, len(calls))
+        self.assertEqual('skipped', root['outcomes']['orders'])
+        self.assertFalse(root['payment_capture']['order_ledgers_complete'])
+        event = root['orders'][0]['payment_events'][0]
+        self.assertTrue(event['complete'])
+        self.assertEqual('order_traversal_failed', event['competition_reason'])
+
+    def test_v4_recognized_empty_resets_health_but_all_rejected_does_not(self):
+        for rows, successful in [([], True), ([self.payment_row()], True),
+                                  ([self.payment_row(status='Pending')], False), (['invalid'], False)]:
+            with self.subTest(rows=rows):
+                session, _ = self.payment_session([self.payment_page(rows)])
+                code, output, _, _ = self.run_bridge(arguments=['--transaction-evidence', '--skip-orders'], payment_session=session)
+                self.assertEqual(0, code)
+                self.assertEqual(successful, json.loads(output)['acquisition']['payments']['successful'])
+
+    def test_v4_later_rate_limit_preserves_global_events_and_stops_requests(self):
+        response = self.payment_page([])
+        response.response.status_code = 429
+        session, calls = self.payment_session([self.payment_page([self.payment_row()], True, 'cursor'), response])
+        code, output, _, _ = self.run_bridge(arguments=['--transaction-evidence', '--skip-orders'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual(2, len(calls))
+        self.assertEqual('rate_limited', root['acquisition']['payments']['failure'])
+        self.assertTrue(root['acquisition']['payments']['successful'])
+        self.assertTrue(root['orders'][0]['payment_events'][0]['complete'])
+        self.assertFalse(root['orders'][0]['financial_evidence']['payments_complete'])
+
+    def test_v4_ledger_failure_retains_earlier_complete_ledger_and_refund_then_stops(self):
+        today = dt.date.today()
+        numbers = ['113-8849250-2919462', '114-1111111-2222222', '115-1111111-2222222']
+        for failure in [bridge.TransactionLoadFailure(), bridge.LoginRequired('private captcha'), ValueError('private schema')]:
+            with self.subTest(failure=type(failure).__name__):
+                session, calls = self.payment_session([self.payment_page([]),
+                    self.payment_page([self.payment_row(), self.payment_row(formattedAmount='$3.00')]), failure])
+                code, output, diagnostics, _ = self.run_bridge({today.year:[Order(number, today, 17.29) for number in numbers]},
+                    ['--transaction-evidence'], payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(0, code)
+                self.assertEqual(3, len(calls))
+                self.assertEqual('partial', root['outcomes']['payments'])
+                self.assertEqual('ledger', root['acquisition']['payments']['stage'])
+                self.assertTrue(root['acquisition']['payments']['successful'])
+                self.assertFalse(root['payment_capture']['order_ledgers_complete'])
+                first = root['orders'][0]
+                self.assertTrue(first['financial_evidence']['payments_complete'])
+                self.assertEqual([-1729, 300], [e['signed_cents'] for e in first['payment_events']])
+                self.assertTrue(all(e['complete'] for e in first['payment_events']))
+                self.assertFalse(root['orders'][1]['financial_evidence']['payments_complete'])
+                self.assertNotIn('private', output + diagnostics)
+
+    def test_v4_capture_bound_retains_only_previously_accepted_page_events(self):
+        pages = []
+        for index in range(5):
+            rows = [self.payment_row(formattedAmount=f'-${cents // 100}.{cents % 100:02}')
+                    for cents in range(index * 1000 + 1, index * 1000 + (1001 if index < 4 else 2))]
+            pages.append(self.payment_page(rows, True, f'cursor-{index}', continuation=index > 0))
+        session, calls = self.payment_session(pages)
+        code, output, _, _ = self.run_bridge(arguments=['--transaction-evidence','--skip-orders'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual(5, len(calls))
+        self.assertEqual('page_budget', root['payment_capture']['stop_reason'])
+        self.assertEqual(4, root['payment_capture']['page_count'])
+        self.assertEqual(4000, len(root['payment_observations']))
+        events = [event for record in root['orders'] for event in record['payment_events']]
+        self.assertEqual(4000, len(events))
+        self.assertNotIn(-4001, [event['signed_cents'] for event in events])
+
+    def test_v4_cancellation_bound_keeps_prior_confirmed_cancellations(self):
+        today = dt.date.today()
+        orders = [Order(f'113-{index:07}-1234567', today, 10, cancelled=True) for index in range(201)]
+        code, output, _, _ = self.run_bridge({today.year:orders})
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual('partial', root['outcomes']['orders'])
+        self.assertEqual(200, len(root['cancellations']))
+        self.assertEqual([], root['orders'])
+
+    def test_v4_duplicate_and_pending_uncertainty_survives_later_auth(self):
+        rows = [self.payment_row(), self.payment_row(), self.payment_row(status='Pending')]
+        session, calls = self.payment_session([self.payment_page(rows, True, 'cursor'), bridge.LoginRequired()])
+        code, output, _, _ = self.run_bridge(arguments=['--transaction-evidence', '--skip-orders'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual(2, len(calls))
+        self.assertEqual(2, len(root['orders'][0]['payment_events']))
+        self.assertFalse(any(e['complete'] for e in root['orders'][0]['payment_events']))
+        self.assertEqual({'settled', 'pending'}, {row['status'] for row in root['payment_observations']})
+        self.assertEqual(2, next(row for row in root['payment_observations'] if row['status'] == 'settled')['multiplicity'])
 
 
 if __name__ == "__main__":

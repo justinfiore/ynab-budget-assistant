@@ -19,7 +19,7 @@ The importer SHALL use the existing amazon-orders requests/JSON payment method w
 
 #### Scenario: Capture mode changes during active cooldown
 - **WHEN** the operator selects first-page capture while cooldown is active
-- **THEN** the importer makes no live Amazon request and does not clear or bypass cooldown
+- **THEN** the importer makes no live request for the cooling-down source and does not clear or bypass its cooldown; independently permitted order retrieval may continue
 
 #### Scenario: Requests does not meet retrieval needs
 - **WHEN** instrumented authorized trials show that requests cannot retrieve usable recent observations or meet agreed coverage needs
@@ -55,8 +55,8 @@ The collector SHALL report requested scope, observed date bounds, page count, te
 - **WHEN** a response is either a recognized authenticated empty terminal history or unrecognized HTML with no rows
 - **THEN** only the former qualifies as successful empty history, and the latter cannot clear health failure or prove no activity
 
-### Requirement: Qualified first-page events preserve coverage limits
-Partial observations SHALL remain distinct from qualified payment events and complete-ledger markers. A healthy intentional first-page capture SHALL emit qualified Approved rows in the same payment-event structure as history mode and make them available to matching and event caching. Its outcome SHALL remain partial and it SHALL NOT claim complete order ledgers. Pending, ambiguous and failed-capture observations SHALL NOT establish matching authority. Existing matching, purchase-scope, allocation, ownership and conflict guards SHALL remain, with absence never treated as proof.
+### Requirement: Qualified partial events preserve coverage limits
+Qualified Approved payments SHALL use the same event representation in both modes, including after later handled failures. Partial observations and complete-ledger markers SHALL remain distinct. Partial outcomes SHALL NOT imply complete ledgers. Pending, ambiguous and failed-response data SHALL NOT authorize matching. Existing financial and ownership guards SHALL remain; absence SHALL NOT count as proof.
 
 #### Scenario: A healthy first page has a qualified charge
 - **WHEN** an intentional first-page capture contains an unambiguous Approved charge with valid amount, currency, date, card and order reference
@@ -73,6 +73,21 @@ Partial observations SHALL remain distinct from qualified payment events and com
 #### Scenario: An independently qualified order-only match exists
 - **WHEN** current guarded order-only evidence qualifies and partial observations provide no unresolved contradiction
 - **THEN** the existing order-only behavior remains available on its own evidence, while a conflicting observed payment blocks the affected write
+
+#### Scenario: Authentication or throttling follows qualified pages
+- **WHEN** a later request requires sign-in, encounters a challenge or returns a rate limit
+- **THEN** further Amazon requests stop, earlier independently qualified events remain usable through a complete validated envelope, failed-response data adds no authority, and the partial failure remains explicit
+
+### Requirement: Per-order ledger verification is best effort
+Global payment pagination SHALL be independent of subsequent per-order ledger verification. The first ledger failure SHALL stop remaining ledger attempts for the run without discarding qualified earlier order/payment facts or creating/extending payment cooldown. Only independently completed and reconciled ledgers may establish complete coverage; a failed or unattempted ledger SHALL remain incomplete.
+
+#### Scenario: First order ledger fails after global pages succeed
+- **WHEN** global payment pages qualify and the first order ledger returns a recognized load failure
+- **THEN** global events remain available for guarded matching and caching, later ledgers are not requested, no payment failure count is incremented, and diagnostics report the ledger stop
+
+#### Scenario: Some ledgers complete before another fails
+- **WHEN** earlier per-order requests qualify and a subsequent ledger fails
+- **THEN** retained facts and independently established earlier coverage remain distinguishable from the incomplete ledger, with no fabricated overall completeness
 
 ### Requirement: Payment diagnostics identify the failed stage privately
 Diagnostics SHALL identify transport, global/order-ledger bootstrap/continuation phase, method, status, recognized layout, bounded row counts and terminal reason. They SHALL omit raw page/JSON bodies, credentials, cookies, tokens, cursors, URL queries, order/payment identifiers and purchase contents. Default operation SHALL NOT retain HAR, traces or screenshots.

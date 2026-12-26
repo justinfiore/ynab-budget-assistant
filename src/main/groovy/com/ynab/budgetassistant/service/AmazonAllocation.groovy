@@ -58,7 +58,11 @@ class AmazonAllocation {
             evidence.purchase_eligible == true && evidence.payment_identity == event.payment_identity &&
             event.currency == 'USD' && evidence.gift_cents == 0 && evidence.reward_cents == 0 &&
             evidence.full_total_cents == -(event.signed_cents as long)
-        if (!refund && order.cachePaymentCoverage == false && !orderOnly) return [eligible:false,reason:'incomplete_cached_payment_coverage']
+        boolean orderBacked = orderOnly || (!refund && evidence.source == 'python' && evidence.purchase_eligible == true &&
+            evidence.payment_identity && evidence.payment_identity == event.payment_identity && event.currency == 'USD')
+        // Independently qualified order facts can reconcile a payment even when
+        // the two sources were retrieved in different runs without a complete ledger.
+        if (!refund && order.cachePaymentCoverage == false && !orderBacked) return [eligible:false,reason:'incomplete_cached_payment_coverage']
         if (refund && !evidence.items) return [eligible:false,reason:'refund_items_unknown']
         Map calculated = costs(evidence)
         if (!calculated.eligible) return refund ? calculated + [reason:calculated.reason == 'unreconciled_costs' ? 'unreconciled_refund' : calculated.reason] : calculated
@@ -67,8 +71,6 @@ class AmazonAllocation {
             if (evidence.mixed_tender || evidence.full_total_cents != bank) return [eligible:false,reason:'unreconciled_refund']
         } else {
             List charges = events.findAll { it.order_id == order.orderId && it.signed_cents < 0 }
-            boolean orderBacked = orderOnly || (evidence.source == 'python' && evidence.purchase_eligible == true &&
-                evidence.payment_identity && evidence.payment_identity == event.payment_identity && event.currency == 'USD')
             if (!integer(evidence.gift_cents) || evidence.reward_cents != 0 || bank + evidence.gift_cents != evidence.full_total_cents ||
                 (orderBacked ? charges.size() > 1 || charges.any { charge ->
                     charge.competition_only == true || !charge.key ||

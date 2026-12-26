@@ -20,6 +20,8 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
     private boolean loginRequired
     boolean transactionLoadFailure
     boolean successfulEnvelope
+    boolean ordersRequested = true
+    boolean paymentsRequested = true
 
     boolean isLoginRequired() { loginRequired }
 
@@ -43,8 +45,9 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                                 '--capture-mode', config.amazonPaymentCaptureMode,
                                 '--timeout-seconds', String.valueOf(config.amazonPythonTimeoutSeconds)]
         if (!config.amazonPythonIncludeHouseholdOrders) command.add('--account-only')
-        if (config.isAmazonTransactionEvidenceEnabled()) command.add('--transaction-evidence')
-        if (config.isAmazonTransactionEvidenceEnabled() && config.amazonCacheEnabled && !config.isDryRun()) {
+        if (!ordersRequested) command.add('--skip-orders')
+        if (paymentsRequested && config.isAmazonTransactionEvidenceEnabled()) command.add('--transaction-evidence')
+        if (paymentsRequested && config.isAmazonTransactionEvidenceEnabled() && config.amazonCacheEnabled && !config.isDryRun()) {
             command.addAll(['--raw-payment-cache', config.amazonJournalFile + '.payments-raw-cache.json',
                             '--cache-retention-days', String.valueOf(config.amazonCacheRetentionDays)])
         }
@@ -58,7 +61,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
         ProcessResult result = runBridge()
         transactionLoadFailure = result.status == ProcessResult.Status.NON_ZERO_EXIT && result.exitCode == 4
         loginRequired = result.status == ProcessResult.Status.NON_ZERO_EXIT && result.exitCode == 3
-        boolean requested = config.isAmazonTransactionEvidenceEnabled()
+        boolean requested = paymentsRequested && config.isAmazonTransactionEvidenceEnabled()
         def failed = new AmazonRetrievalResult('failed', requested ? 'failed' : 'not_requested', [])
         logDiagnostics(result.stderr)
         if (!result.success && !transactionLoadFailure) {
@@ -77,6 +80,17 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             }
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
+                if (d.operation == 'order_failure') {
+                    if (d.keySet() != (['operation','stage','reason','error_kind','status','prior_success'] as Set) ||
+                        !(d.stage in ['order_list','order_detail']) || !(d.prior_success instanceof Boolean) ||
+                        !(d.reason in ['authentication','rate_limited','source_failure','time_budget','page_budget','repeated_cursor']) ||
+                        !(d.error_kind in ['KeyError','TypeError','ValueError','AttributeError','JSONDecodeError','AmazonAuthError',
+                            'AmazonAuthRedirectError','LoginRequired','CaptureStopped','ConnectionError','Timeout','HTTPError','RetrievalLimitExceeded','other']) ||
+                        (d.status != null && (!(d.status instanceof Integer) || d.status < 100 || d.status > 599))) return
+                    logger.warn('Amazon order acquisition failed: stage={} reason={} error={} status={} prior_success={}',
+                        d.stage, d.reason, d.error_kind, d.status, d.prior_success)
+                    return
+                }
                 if (d.operation == 'authentication_required') {
                     if (d.keySet() != (['operation','stage','trigger'] as Set) ||
                         !(d.stage in ['unknown','session_login','order_list','order_detail','payment_history','order_payment_ledger']) ||
@@ -117,36 +131,61 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
     }
 
     private AmazonRetrievalResult decodeEnvelope(String output, boolean loadFailure = false) {
-        boolean requested = config.isAmazonTransactionEvidenceEnabled()
+        boolean requested = paymentsRequested && config.isAmazonTransactionEvidenceEnabled()
         def failed = new AmazonRetrievalResult('failed', requested ? 'failed' : 'not_requested', [])
         try {
             def root = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(output)
-            if (!root?.isObject() || !root.path('schema_version').isIntegralNumber() || root.path('schema_version').intValue() != 3) {
-                logger.warn('Amazon bridge version mismatch; deploy the schema-v3 bridge and caller together')
+            if (!root?.isObject() || !root.path('schema_version').isIntegralNumber() || root.path('schema_version').intValue() != 4) {
+                logger.warn('Amazon bridge version mismatch; deploy the schema-v4 bridge and caller together')
                 return failed
             }
-            if (root.size() != 6 || !root.path('orders').isArray() || !root.path('outcomes').isObject() || !root.path('cancellations').isArray() ||
+            if (root.size() != 7 || !root.path('acquisition').isObject() || !root.path('orders').isArray() || !root.path('outcomes').isObject() || !root.path('cancellations').isArray() ||
                 !root.path('payment_capture').isObject() || !root.path('payment_observations').isArray() || root.path('payment_observations').size() > 4000) return failed
             def statuses = root.path('outcomes')
             String ordersStatus = statuses.path('orders').asText('')
             String paymentsStatus = statuses.path('payments').asText('')
-            if (!(ordersStatus in ['success', 'failed']) ||
+            if (!(ordersStatus in (ordersRequested ? ['success', 'partial', 'failed'] : ['skipped'])) ||
                 !(paymentsStatus in (requested ? ['success', 'partial', 'failed'] : ['not_requested']))) return failed
+            Map acquisition = objectMapper.convertValue(root.path('acquisition'), Map)
+            if (acquisition.keySet() != (['orders','payments'] as Set)) return failed
+            for (String source : ['orders','payments']) {
+                def a = acquisition[source]
+                if (!(a instanceof Map) || a.keySet() != (['successful','failure','stage'] as Set) ||
+                    !(a.successful instanceof Boolean) ||
+                    !(a.failure in ['none','authentication','rate_limited','load_failure','source_failure','transport_failure',
+                        'schema_failure','time_budget','page_budget','repeated_cursor','missing_cursor','unordered_history']) ||
+                    !(a.stage in (source == 'orders' ? ['not_requested','order_list','order_detail'] : ['not_requested','global','ledger'])) ||
+                    (a.stage == 'not_requested' && (a.successful || a.failure != 'none'))) return failed
+            }
+            if ((!ordersRequested && acquisition.orders.stage != 'not_requested') ||
+                (!requested && acquisition.payments.stage != 'not_requested') ||
+                (ordersStatus == 'success' && (!acquisition.orders.successful || acquisition.orders.failure != 'none')) ||
+                (paymentsStatus == 'success' && acquisition.payments.failure != 'none') ||
+                loadFailure != (acquisition.payments.failure == 'load_failure' && acquisition.payments.stage == 'global')) return failed
             Map capture = objectMapper.convertValue(root.path('payment_capture'), Map)
             List<Map> observations = root.path('payment_observations').collect { node ->
                 if (!node.isObject()) throw new IllegalArgumentException('Invalid observation')
                 AmazonPaymentObservations.validate(objectMapper.convertValue(node, Map))
             }
             validateCapture(capture, observations, paymentsStatus, loadFailure)
+            if ((acquisition.payments.successful && capture.page_count == 0) ||
+                (capture.page_count > 0 && acquisition.payments.stage == 'not_requested') ||
+                (capture.health == 'load_failed') != (acquisition.payments.failure == 'load_failure') ||
+                (capture.health == 'auth_required' && acquisition.payments.failure != 'authentication' &&
+                    !(acquisition.orders.failure == 'authentication' && acquisition.payments.stage == 'not_requested')) ||
+                (acquisition.payments.failure == 'authentication' && capture.health != 'auth_required') ||
+                (acquisition.payments.stage == 'ledger' && !capture.terminal_stage.startsWith('order_ledger')) ||
+                (acquisition.payments.stage == 'global' && !capture.terminal_stage.startsWith('global')) ||
+                (acquisition.payments.failure == 'rate_limited' && capture.health != 'unavailable')) return failed
             observations = AmazonPaymentObservations.merge([], observations)
-            boolean firstPageEvents = paymentsStatus == 'partial' && capture.mode == 'first_page' && capture.health == 'loaded'
+            boolean partialEvents = paymentsStatus == 'partial'
             Map<String, String> cancellations = [:]
             for (def node : root.path('cancellations')) {
                 if (!node.isObject() || node.size() != 2 || !node.path('order_number').isTextual() ||
                     !node.path('order_placed_date').isTextual()) return failed
                 String id = node.path('order_number').textValue()
                 String date = node.path('order_placed_date').textValue()
-                if (!id?.trim() || cancellations.containsKey(id) || ordersStatus != 'success') return failed
+                if (!id?.trim() || cancellations.containsKey(id) || !(ordersStatus in ['success','partial'])) return failed
                 LocalDate.parse(date)
                 cancellations[id] = date
             }
@@ -155,17 +194,18 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                 if (!node.isObject()) return failed
                 PythonBridgeOrder record = objectMapper.treeToValue(node, PythonBridgeOrder)
                 AmazonOrder order = record == null ? null : mapOrder(record, orders.size())
-                if ((paymentsStatus != 'success' && !firstPageEvents && record.paymentEvents) ||
-                    (paymentsStatus != 'success' && record.financialEvidence?.payments_complete == true) ||
+                if ((paymentsStatus != 'success' && !partialEvents && record.paymentEvents) ||
+                    (paymentsStatus != 'success' && record.financialEvidence?.payments_complete == true &&
+                        (!partialEvents || capture.mode != 'history' || acquisition.payments.stage != 'ledger')) ||
                     (record.paymentEvents?.any { !(it instanceof Map) })) return failed
-                if (firstPageEvents && record.paymentEvents?.any { event ->
+                if (partialEvents && record.paymentEvents?.any { event ->
                     event.order_id != order?.orderId || (event.complete == true && !observations.any { row ->
                         AmazonPaymentObservations.corroborates(row, event)
                     })
                 }) return failed
                 if (!order) continue
                 if (
-                    ((ordersStatus == 'failed' || cancellations.containsKey(order.orderId)) && order.financialEvidence.purchase_eligible == true)) return failed
+                    ((ordersStatus in ['failed','skipped'] || cancellations.containsKey(order.orderId)) && order.financialEvidence.purchase_eligible == true)) return failed
                 if (orders.containsKey(order.orderId)) {
                     orders[order.orderId].financialEvidence.conflicting_source = true
                     logger.warn('Duplicate Python Amazon order; first record retained without financial authority')
@@ -176,7 +216,8 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             successfulEnvelope = true
             logger.info('Amazon payment capture: mode={} health={} coverage={} stage={} reason={} pages={} observations={} rejected={}',
                 capture.mode,capture.health,capture.coverage,capture.terminal_stage,capture.stop_reason,capture.page_count,observations.size(),capture.rejected_rows)
-            return new AmazonRetrievalResult(ordersStatus, paymentsStatus, new ArrayList<>(orders.values()), cancellations, observations, capture)
+            loginRequired = acquisition.values().any { it.failure == 'authentication' }
+            return new AmazonRetrievalResult(ordersStatus, paymentsStatus, new ArrayList<>(orders.values()), cancellations, observations, capture, acquisition)
         } catch (Exception ignored) {
             logger.warn('Python Amazon bridge returned an invalid outcome envelope')
             return failed
@@ -203,20 +244,19 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
         if (c.observed_start != (dates ? dates.min() : null) || c.observed_end != (dates ? dates.max() : null) ||
             observations.any { it.stop_reason != c.stop_reason } ||
             (observations && c.page_count == 0) ||
-            loadFailure != (c.health == 'load_failed') || (loadFailure && c.stop_reason != 'load_failure') ||
-            c.health == 'auth_required' ||
+            (loadFailure && (c.health != 'load_failed' || c.stop_reason != 'load_failure')) ||
             (outcome != 'not_requested' && (c.health == 'not_requested' || c.terminal_stage == 'not_requested' || c.stop_reason == 'not_requested')) ||
             (outcome != 'success' && c.order_ledgers_complete) ||
             (outcome == 'success' && (c.mode != 'history' || c.health != 'loaded' || c.rejected_rows != 0 ||
                 !(c.coverage in ['requested_range','exhausted']) || !(c.stop_reason in ['source_terminal','date_boundary']))) ||
             (outcome == 'not_requested' && (observations || c.health != 'not_requested' || c.page_count != 0 || c.coverage != 'unknown' || c.stop_reason != 'not_requested')) ||
             (outcome == 'failed' && (observations || c.health == 'loaded')) ||
-            (outcome == 'partial' && !observations && !(c.mode == 'first_page' && c.health == 'loaded')) ||
+            (outcome == 'partial' && !observations && c.page_count == 0) ||
             (c.mode == 'first_page' && (c.order_ledgers_complete || c.page_count > 1 ||
                 !(c.terminal_stage in ['global_bootstrap','not_requested']) || observations.any { it.stages != ['global_bootstrap'] })) ||
             (c.health == 'loaded' && (c.page_count == 0 || c.rejected_rows != 0 || c.coverage == 'unknown' ||
                 (outcome == 'partial' && c.mode != 'first_page') || !(c.stop_reason in ['source_terminal','date_boundary','intentional_first_page']))) ||
-            (c.health in ['unavailable','load_failed'] && (c.order_ledgers_complete || !(c.coverage in ['unknown','partial'])))) {
+            (c.health in ['unavailable','load_failed','auth_required'] && (c.order_ledgers_complete || !(c.coverage in ['unknown','partial'])))) {
             throw new IllegalArgumentException('Contradictory capture')
         }
     }
@@ -268,17 +308,19 @@ class AmazonRetrievalResult {
     final Map<String, String> cancellations
     final List<Map> observations
     final Map capture
+    final Map acquisition
 
     boolean isPaymentsUsable() {
-        paymentsStatus == 'success' || (paymentsStatus == 'partial' && capture.mode == 'first_page' && capture.health == 'loaded')
+        paymentsStatus in ['success','partial']
     }
 
-    AmazonRetrievalResult(String ordersStatus, String paymentsStatus, List<AmazonOrder> records, Map<String, String> cancellations = [:], List<Map> observations = [], Map capture = [:]) {
+    AmazonRetrievalResult(String ordersStatus, String paymentsStatus, List<AmazonOrder> records, Map<String, String> cancellations = [:], List<Map> observations = [], Map capture = [:], Map acquisition = [:]) {
         this.ordersStatus = ordersStatus
         this.paymentsStatus = paymentsStatus
         this.records = records
         this.cancellations = Collections.unmodifiableMap(new LinkedHashMap<>(cancellations))
         this.observations = observations
         this.capture = capture
+        this.acquisition = acquisition
     }
 }

@@ -17,6 +17,7 @@ class AmazonService {
     private final Configuration config
     private final AmazonOrderFetcher orderFetcher
     private final AmazonLoadCooldown cooldown
+    private final AmazonLoadCooldown ordersCooldown
     private final Clock clock
     boolean enrichmentBlocked
     private boolean cacheOnly
@@ -31,20 +32,31 @@ class AmazonService {
         this.orderFetcher = orderFetcher
         this.cooldown = cooldown
         this.clock = clock
+        this.ordersCooldown = new AmazonLoadCooldown(config, clock, 'orders')
     }
 
     boolean shouldSkipAmazon() {
         if (cooldown.state != AmazonLoadCooldown.State.READY) cooldown.shouldSkip()
+        if (ordersCooldown.state != AmazonLoadCooldown.State.READY) ordersCooldown.shouldSkip()
         enrichmentBlocked = !config.amazonEnabled || cooldown.state == AmazonLoadCooldown.State.UNSAFE ||
-            (cooldown.state == AmazonLoadCooldown.State.ACTIVE && !config.amazonCacheEnabled)
+            ordersCooldown.state == AmazonLoadCooldown.State.UNSAFE
         enrichmentBlocked
     }
 
-    private void recordLoadResult(PythonAmazonOrderFetcher fetcher, AmazonRetrievalResult result) {
-        if (fetcher.transactionLoadFailure) {
-            cooldown.failed()
-        } else if (result.paymentsUsable) {
-            cooldown.recovered()
+    private void recordLoadResult(AmazonRetrievalResult result) {
+        if (!result.acquisition) {
+            logger.warn('Amazon acquisition stage=process reason=invalid_or_fatal_result orders={} payments={}; no qualified live success, source cooldowns unchanged', result.ordersStatus, result.paymentsStatus)
+        }
+        result.acquisition.each { String source, Map health ->
+            AmazonLoadCooldown state = source == 'payments' ? cooldown : ordersCooldown
+            logger.info('Amazon acquisition source={} stage={} reason={} successful={}', source, health.stage, health.failure, health.successful)
+            if (health.successful) state.recovered()
+            if (source == 'payments' && health.stage == 'ledger' && health.failure != 'none') {
+                logger.info('Amazon cooldown source=payments stage=ledger reason={}; ledger failure does not increment or extend cooldown', health.failure)
+            }
+            if ((source == 'payments' && health.stage == 'global' && health.failure == 'load_failure') ||
+                (source == 'orders' && !(health.failure in ['none','authentication','rate_limited']))) state.failed()
+            else if (!health.successful) logger.info('Amazon cooldown source={} stage={} reason={}; no qualifying reset or failure, cooldown unchanged', source, health.stage, health.failure)
         }
     }
     
@@ -58,10 +70,13 @@ class AmazonService {
         enrichmentBlocked = true
         List<AmazonOrder> orders = []
         cooldown.locked({
-            enrichmentBlocked = false
-            cacheOnly = cooldown.state == AmazonLoadCooldown.State.ACTIVE
-            orders = fetchOrders(cacheOnly)
-        }, config.amazonCacheEnabled)
+            ordersCooldown.locked({
+                enrichmentBlocked = false
+                cacheOnly = ordersCooldown.state == AmazonLoadCooldown.State.ACTIVE &&
+                    (cooldown.state == AmazonLoadCooldown.State.ACTIVE || !config.isAmazonTransactionEvidenceEnabled())
+                orders = fetchOrders(cacheOnly)
+            }, true)
+        }, true)
         orders
     }
 
@@ -73,6 +88,7 @@ class AmazonService {
         Map<String, String> cancelledOrders = [:]
         boolean paymentsSucceeded = false
         boolean ordersSucceeded = false
+        boolean fullCoverage = false
         boolean stopFetching = false
         Set<String> enabledSources = [] as Set
         boolean hasCsvConfig = config.amazonCsvFilePath
@@ -80,23 +96,29 @@ class AmazonService {
         else if (orderFetcher) enabledSources << 'email'
         if (hasCsvConfig) enabledSources << 'csv'
         if (config.amazonRefundEmailEvidenceEnabled) enabledSources << 'email'
+        boolean ordersReady = ordersCooldown.state == AmazonLoadCooldown.State.READY
+        if (!ordersReady) logger.info('Amazon acquisition source=orders skipped reason=cooldown; order fetchers, CSV, refund email and detail backfill skipped; cache replay continues')
+        if (cooldown.state != AmazonLoadCooldown.State.READY) logger.info('Amazon acquisition source=payments skipped reason=cooldown; cache replay continues')
 
-        if (!replayOnly && !orderFetcher && !hasCsvConfig) {
+        if (!replayOnly && ordersReady && !orderFetcher && !hasCsvConfig) {
             throw new IllegalStateException(
                 "Neither a configured Amazon order fetcher nor CSV file path is available."
             )
         }
 
-        if (!replayOnly && orderFetcher) {
+        if (!replayOnly && orderFetcher && (ordersReady || orderFetcher instanceof PythonAmazonOrderFetcher)) {
             logger.info("Attempting to fetch Amazon orders using ${orderFetcher.class.simpleName}...")
             if (orderFetcher instanceof PythonAmazonOrderFetcher) {
+                orderFetcher.ordersRequested = ordersCooldown.state == AmazonLoadCooldown.State.READY
+                orderFetcher.paymentsRequested = cooldown.state == AmazonLoadCooldown.State.READY
                 AmazonRetrievalResult result = orderFetcher.fetchOutcomes()
                 logger.info('Amazon source outcomes: source=python orders={} payments={}', result.ordersStatus, result.paymentsStatus)
                 cancelledOrders.putAll(result.cancellations)
-                recordLoadResult(orderFetcher, result)
-                stopFetching = orderFetcher.transactionLoadFailure
-                ordersSucceeded = result.ordersStatus == 'success'
+                recordLoadResult(result)
+                stopFetching = orderFetcher.loginRequired
+                ordersSucceeded = result.ordersStatus in ['success','partial']
                 paymentsSucceeded = result.paymentsUsable
+                fullCoverage = result.ordersStatus == 'success' && result.paymentsStatus == 'success'
                 observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
                 if (ordersSucceeded) {
@@ -112,7 +134,7 @@ class AmazonService {
             }
         }
 
-        if (!replayOnly && !stopFetching && hasCsvConfig) {
+        if (!replayOnly && ordersCooldown.state == AmazonLoadCooldown.State.READY && hasCsvConfig) {
             logger.info("Loading orders from CSV file: ${config.amazonCsvFilePath}")
             List<AmazonOrder> csvOrders = getOrdersFromCsv()
             logger.info('Amazon source outcome: source=csv orders={}', csvQualified ? 'success' : 'unqualified')
@@ -120,19 +142,20 @@ class AmazonService {
             else allOrders.addAll(csvOrders)
         }
 
-        if (!replayOnly && !stopFetching && config.isAmazonTransactionEvidenceEnabled() && !(orderFetcher instanceof PythonAmazonOrderFetcher)) {
+        if (!replayOnly && !stopFetching && cooldown.state == AmazonLoadCooldown.State.READY && config.isAmazonTransactionEvidenceEnabled() && !(orderFetcher instanceof PythonAmazonOrderFetcher)) {
             try {
                 def evidenceFetcher = new PythonAmazonOrderFetcher(config)
+                evidenceFetcher.ordersRequested = ordersCooldown.state == AmazonLoadCooldown.State.READY
                 AmazonRetrievalResult result = evidenceFetcher.fetchOutcomes()
                 cancelledOrders.putAll(result.cancellations)
-                recordLoadResult(evidenceFetcher, result)
-                stopFetching = evidenceFetcher.transactionLoadFailure
+                recordLoadResult(result)
+                stopFetching = evidenceFetcher.loginRequired
                 paymentsSucceeded = result.paymentsUsable
                 observations.addAll(result.observations)
                 if (paymentsSucceeded) liveEvents.addAll(result.records.collectMany { it.paymentEvents ?: [] })
             } catch (Exception ignored) { logger.warn('Supplemental Amazon payment evidence unavailable; category writes require independent association') }
         }
-        if (!replayOnly && !stopFetching && config.amazonRefundEmailEvidenceEnabled && !(orderFetcher instanceof EmailAmazonOrderFetcher)) {
+        if (!replayOnly && !stopFetching && ordersCooldown.state == AmazonLoadCooldown.State.READY && config.amazonRefundEmailEvidenceEnabled && !(orderFetcher instanceof EmailAmazonOrderFetcher)) {
             try {
                 def email = new EmailAmazonOrderFetcher(config)
                 def refunds = email.fetchOrders().findAll { it.isReturn }
@@ -144,7 +167,7 @@ class AmazonService {
 
         if (config.amazonCacheEnabled) {
             allOrders = new AmazonRetrievalCache(config, clock).assemble(qualifiedOrders, liveEvents, paymentsSucceeded,
-                cancelledOrders, enabledSources, ordersSucceeded && paymentsSucceeded, allOrders, observations)
+                cancelledOrders, enabledSources, fullCoverage, allOrders, observations)
         } else {
             allOrders.addAll(qualifiedOrders.values().flatten() as List<AmazonOrder>)
             liveEvents.groupBy { it.order_id }.each { id, events -> allOrders << new AmazonOrder(orderId:id, paymentEvents:events) }

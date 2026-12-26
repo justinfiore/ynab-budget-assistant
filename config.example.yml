@@ -19,11 +19,11 @@ retailers:
     journal_file: "amazon-journal.json"  # Protected intent, ownership and item provenance; keep across runs
     transaction_load_backoff:
       max_hours: 48  # Optional positive integer cap; omitted defaults to 48 (schema version stays 2)
-    # Repeated refresh-required transaction-load errors pause only Amazon: 1, 2, 4, 8, 16, 32, 48 hours.
-    # Automatic state survives restarts in <journal_file>.load-cooldown, separate from enabled: false.
-    # Only a successful normal fetch requesting transaction history clears it; orders-only does not.
-    # Dry-run fetches/previews unless cooldown is active, and never changes the sidecar. Unsafe sidecars pause Amazon.
-    # Keep Nextcloud's manual pause through 2026-12-15 13:40:14 UTC and a manual browser test; see AMAZON.md.
+    # Orders and Payments cool down independently: 1, 2, 4, 8, 16, 32, 48 hours.
+    # Payments keep <journal_file>.load-cooldown; orders use <journal_file>.orders-load-cooldown.
+    # Qualified live source progress resets its count; later global payment load failure starts count one.
+    # Best-effort ledger failure stops remaining ledgers without incrementing payment cooldown.
+    # Dry-run obeys source cooldowns without changing either sidecar; unsafe state still fails closed.
     payment_accounts: {}  # Confirm with --amazon-payment-accounts; e.g. "python:visa:1234": "existing-account-id"
     categorization:
       categories: []  # Independent existing IDs; --amazon-categories selects them, with NO default
@@ -33,7 +33,7 @@ retailers:
     #   enabled: false  # Default true ONLY in Python mode; explicit true elsewhere requires Python settings
     #   capture_mode: "history"  # history (default) or first_page; same requests fetcher, no alternate method
     # first_page skips payment continuation, order ledgers and payment-only detail backfill.
-    # Healthy first_page emits matching events without claiming complete history or clearing expired cooldown.
+    # Qualified partial events remain usable after later handled failures, without claiming complete history.
     cache:
       enabled: true  # Disable to dispose of the three disposable retrieval caches on the next non-dry run
       retention_days: 10  # Positive whole days from the original order or completed payment date

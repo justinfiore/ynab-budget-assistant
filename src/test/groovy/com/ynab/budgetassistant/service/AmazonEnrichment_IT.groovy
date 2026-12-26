@@ -159,7 +159,7 @@ class AmazonEnrichment_IT extends Specification {
         'pending' | false
     }
 
-    def 'delayed bank arrival uses cached evidence during cooldown in #mode mode with dry run #dry'() {
+    def 'delayed bank arrival uses cached evidence during both cooldowns in #mode mode with dry run #dry'() {
         given:
         def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
         def firstClock = java.time.Clock.fixed(start, java.time.ZoneOffset.UTC)
@@ -177,11 +177,12 @@ class AmazonEnrichment_IT extends Specification {
         assert first.getOrders().size() == 1
         def laterCooldown = new AmazonLoadCooldown(config, laterClock)
         laterCooldown.failed()
+        new AmazonLoadCooldown(config, laterClock, 'orders').failed()
         byte[] cooldownBytes = Files.readAllBytes(laterCooldown.path)
         def forbidden = Mock(PythonAmazonOrderFetcher)
         def restarted = new AmazonService(config, forbidden, new AmazonLoadCooldown(config, laterClock), laterClock)
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
-        List stateFiles = ['', '.orders-cache.json', '.payments-cache.json', '.load-cooldown'].collect {
+        List stateFiles = ['', '.orders-cache.json', '.payments-cache.json', '.load-cooldown', '.orders-load-cooldown'].collect {
             java.nio.file.Path.of(config.amazonJournalFile + it)
         }
         Map originalBytes = stateFiles.collectEntries { [(it):Files.readAllBytes(it)] }
@@ -216,7 +217,7 @@ class AmazonEnrichment_IT extends Specification {
         'item_categories' | true
     }
 
-    def 'cooldown replay preserves distinct refund categories without resolving equal-value ambiguity'() {
+    def 'both cooldowns preserve cached refund categories without resolving equal-value ambiguity'() {
         given:
         def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-23T12:00:00Z'), java.time.ZoneOffset.UTC)
         def seed = java.time.Clock.offset(clock, java.time.Duration.ofDays(-3))
@@ -236,6 +237,7 @@ class AmazonEnrichment_IT extends Specification {
             true, [:], ['python','email'] as Set, true)
         def cooldown = new AmazonLoadCooldown(config, clock)
         cooldown.failed()
+        new AmazonLoadCooldown(config, clock, 'orders').failed()
         def forbidden = Mock(PythonAmazonOrderFetcher)
         remote.one = AmazonEnrichment.snapshot(AmazonFixture.transaction('one', 10000L))
         remote.two = AmazonEnrichment.snapshot(AmazonFixture.transaction('two', secondCents * 10L))
@@ -361,6 +363,67 @@ class AmazonEnrichment_IT extends Specification {
 
         where:
         control << ['mixed_age', 'expired_order', 'human_edit', 'account_mismatch']
+    }
+
+    def 'independent cached order and payment captures support delayed categorization for #sequence with #control'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long days -> java.time.Clock.fixed(start.plusSeconds(days * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.amazonTransactionEvidenceEnabled = true
+        def order = orderBased()
+        def payment = AmazonFixture.event()
+        def sources = ['python'] as Set
+        if (sequence == 'payments_first') {
+            payment += [competition_only:true,competition_reason:'order_traversal_failed']
+            new AmazonRetrievalCache(config, at(0)).assemble([:], [payment], true, [:], sources, false)
+            new AmazonRetrievalCache(config, at(1)).assemble([python:[order]], [], false, [:], sources, false)
+        } else {
+            new AmazonRetrievalCache(config, at(0)).assemble([python:[order]], [], false, [:], sources, false)
+            new AmazonRetrievalCache(config, at(1)).assemble([:], [payment], true, [:], sources, false)
+        }
+        if (control == 'card_conflict' || control == 'pending') {
+            Map row = BridgeFixture.observation(order_ids:[order.orderId],date:order.orderDate,signed_cents:-6500L)
+            if (control == 'card_conflict') row.payment_identity = 'python:visa:9876'
+            else row.status = 'pending'
+            new AmazonRetrievalCache(config, at(2)).assemble([:], [], false, [:], sources, false, [], [row])
+        }
+        if (control == 'duplicates') new AmazonRetrievalCache(config, at(2)).assemble([:],
+            [AmazonFixture.event(),AmazonFixture.event()], true, [:], sources, false)
+        if (control == 'order_conflict') {
+            def changed = orderBased()
+            changed.financialEvidence.full_total_cents = 6400L
+            new AmazonRetrievalCache(config, at(2)).assemble([python:[changed]], [], false, [:], sources, false)
+        }
+        if (control == 'expired') config.amazonCacheRetentionDays = 7
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:'2026-11-27']
+        if (control == 'human_edit') remote.tx += [approved:true,category_id:'e',memo:'Keep my category']
+        def replay = new AmazonRetrievalCache(config, at(7)).assemble([:], [], false, [:], sources, false)
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')], replay, ynab, false)
+
+        then:
+        writes.size() == (control == 'none' ? 1 : 0)
+        if (control == 'none') {
+            assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+            assert remote.tx.subtransactions*.category_id == ['e','pets']
+            assert remote.tx.memo.endsWith(AmazonFixture.URL)
+            assert !replay.any { it.financialEvidence.payments_complete || it.cachePaymentCoverage }
+            assert result.preview.any { it.status == 'split' }
+        }
+        if (control == 'human_edit') assert remote.tx.memo == 'Keep my category'
+
+        where:
+        sequence         | control
+        'orders_first'   | 'none'
+        'payments_first' | 'none'
+        'orders_first'   | 'card_conflict'
+        'orders_first'   | 'pending'
+        'orders_first'   | 'duplicates'
+        'orders_first'   | 'order_conflict'
+        'orders_first'   | 'expired'
+        'orders_first'   | 'human_edit'
     }
 
     def 'cached replay recovers an uncertain write without applying it twice'() {

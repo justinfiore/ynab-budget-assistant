@@ -2,7 +2,7 @@ package com.ynab.budgetassistant.service
 
 import com.fasterxml.jackson.databind.ObjectMapper
 
-/** Complete v3 envelopes for tests that are not testing protocol corruption. */
+/** Complete v4 envelopes for tests that are not testing protocol corruption. */
 class BridgeFixture {
     static Map envelope(Map fields = [:]) {
         Map outcomes = fields.outcomes ?: [orders:'success', payments:'not_requested']
@@ -13,7 +13,14 @@ class BridgeFixture {
             order_ledgers_complete:false, terminal_stage:payment == 'not_requested' ? 'not_requested' : 'global_bootstrap',
             stop_reason:payment == 'success' ? 'source_terminal' : payment == 'not_requested' ? 'not_requested' : 'schema_failure',
             health:payment == 'success' ? 'loaded' : payment == 'not_requested' ? 'not_requested' : 'unavailable']
-        [schema_version:3, orders:[], outcomes:outcomes, cancellations:[], payment_observations:[], payment_capture:capture] + fields
+        Map actualCapture = fields.payment_capture ?: capture
+        Map acquisition = [orders:[successful:outcomes.orders == 'success', failure:outcomes.orders in ['failed','partial'] ? 'source_failure' : 'none',
+                stage:outcomes.orders == 'skipped' ? 'not_requested' : 'order_list'],
+            payments:[successful:actualCapture.health == 'loaded',
+                failure:actualCapture.health == 'load_failed' ? 'load_failure' : actualCapture.health == 'auth_required' ? 'authentication' : actualCapture.health == 'unavailable' ? actualCapture.stop_reason : 'none',
+                stage:payment == 'not_requested' ? 'not_requested' : (actualCapture.terminal_stage.startsWith('order_ledger') ? 'ledger' : 'global')]]
+        [schema_version:4, orders:[], outcomes:outcomes, cancellations:[], payment_observations:[], payment_capture:capture,
+            acquisition:acquisition] + fields
     }
 
     static String json(Map fields = [:]) { new ObjectMapper().writeValueAsString(envelope(fields)) }

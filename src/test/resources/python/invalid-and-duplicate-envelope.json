@@ -1,5 +1,6 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
+  "acquisition": {"orders":{"successful":true,"failure":"none","stage":"order_list"},"payments":{"successful":false,"failure":"none","stage":"not_requested"}},
   "outcomes": {"orders": "success", "payments": "not_requested"},
   "cancellations": [],
   "payment_observations": [],

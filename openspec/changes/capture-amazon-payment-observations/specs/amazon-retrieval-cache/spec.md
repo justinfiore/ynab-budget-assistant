@@ -15,7 +15,7 @@ Qualified live facts SHALL retain precedence within source-date retention and co
 
 #### Scenario: Orders succeed while transactions fail
 - **WHEN** orders qualify but payment retrieval fails after some recognized observations
-- **THEN** orders update independently, safe authoritative cached payments remain available, and validated observations may be retained only in their separate non-authoritative representation
+- **THEN** orders update independently, earlier individually qualified payment events and safe cached payments remain available, and unqualified observations retain their separate non-authoritative representation
 
 #### Scenario: Transactions succeed while orders fail
 - **WHEN** payment history qualifies but order retrieval fails
@@ -34,6 +34,17 @@ Qualified live facts SHALL retain precedence within source-date retention and co
 - **THEN** the existing event cache retains them with the same source-date expiry and conflict rules as history-mode events, without creating or refreshing complete-ledger markers
 
 ## ADDED Requirements
+
+### Requirement: Independently captured evidence can reconcile a purchase
+Unexpired independently qualified order and payment facts SHALL be eligible for the same order-backed matching and allocation rules as live evidence, without requiring identical retrieval timestamps or a complete ledger marker. Exact amount/account/date, reconciled costs, purchase scope, duplicate/conflict and ownership guards SHALL remain. Cache replay SHALL NOT imply acquisition recovery or complete ledger coverage.
+
+#### Scenario: Order and payment arrive on different runs before the bank transaction
+- **WHEN** a qualified order and payment are retained on different runs in either sequence and a later bank transaction meets the existing matching and accounting rules
+- **THEN** a subsequent cache-only run may update its memo, category or item splits without a new Amazon request or complete-ledger claim
+
+#### Scenario: Independent facts conflict or expire
+- **WHEN** retained facts contradict one another, have unresolved occurrence ambiguity or lack required unexpired purchase/accounting evidence
+- **THEN** combining captures does not authorize a financial allocation and diagnostics preserve the applicable rejection reason
 
 ### Requirement: Raw diagnostic storage cannot block independent retrieval
 During live retrieval, unavailable raw-cache storage SHALL disable raw recording for that run and emit a fixed safe warning, without discarding independently qualified order or payment results. Unsafe or incompatible files SHALL remain untouched. Session cleanup SHALL cover raw-cache initialization. Offline replay SHALL fail when its required raw cache is unavailable.
