@@ -75,7 +75,11 @@ contains private account data and must not be printed, committed, or shared as a
 debug log. It uses mode 0600, POSIX locks compatible with Java, atomic replacement,
 a 32 MiB/1,000-row bound, and scope based on config/session paths, Amazon origin
 and Household selection. Unknown or unsafe existing files are not overwritten.
-The bridge validates this storage before contacting Amazon when recording is enabled.
+The bridge validates this optional storage before contacting Amazon when recording is enabled.
+If storage is unsafe, incompatible, locked, full or unsupported on the platform,
+it logs one fixed warning and disables raw recording for that run without blocking
+order/payment retrieval. Failed page writes have the same behavior. Existing unsafe
+files are not overwritten. Offline replay still fails if its required raw cache is unavailable.
 
 Raw rows use the same source-date cutoff described below, not a new capture-time
 TTL. Only date extraction is needed before storage; the other source fields remain
@@ -225,9 +229,9 @@ An observed payment redirect through the configured sign-in route requires login
 if its final response is HTTP 200. The bridge reports `auth_required` and accepts no new
 stdout in this case; it does not retry, refresh credentials or clear cooldown.
 
-**First-page health does not clear expired cooldown in this implementation.** That
-recovery change still requires explicit approval (OpenSpec task 3.5). A later named
-load failure extends backoff despite earlier observations. Active cooldown, manual
+**Healthy live first-page retrieval clears expired cooldown and resets the failure count.**
+This includes recognized empty results without claiming complete historical coverage.
+A later named load failure extends backoff despite earlier observations. Active cooldown, manual
 pause and unsafe locks still prevent every Amazon request; selecting `first_page`
 does not bypass those gates. Authentication/schema/transport failures and cache replay
 cannot clear cooldown either.

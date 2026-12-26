@@ -8,7 +8,7 @@ import tempfile
 import sys
 import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -54,12 +54,13 @@ class BridgeTests(unittest.TestCase):
         conf = types.ModuleType("amazonorders.conf")
         conf.AmazonOrdersConfig = lambda **_: object()
         session = types.ModuleType("amazonorders.session")
+        closed = []
         class Session:
             def __init__(self, **kwargs):
                 self.is_authenticated = False
                 self.io = kwargs.get("io")
                 self.config = object()
-                self.session = types.SimpleNamespace(close=lambda: None)
+                self.session = types.SimpleNamespace(close=lambda: closed.append(True))
                 if payment_session:
                     self.config = payment_session.config
                     self.post = payment_session.post
@@ -110,6 +111,7 @@ class BridgeTests(unittest.TestCase):
                 patch.object(bridge, "create_session", return_value=Session(io=bridge.NonInteractiveIO())), \
                 redirect_stdout(output), redirect_stderr(errors):
             code = bridge.main(["--config-path", "/safe/config.yml", *arguments])
+        self.assertEqual([] if '--preflight' in arguments else [True], closed)
         return code, output.getvalue(), errors.getvalue(), calls
 
     def test_auth_exit_reports_fixed_stage_and_trigger_without_exception_text(self):
@@ -1241,6 +1243,46 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 cache.access([])
             self.assertEqual(original, Path(target).read_bytes())
+
+    @unittest.skipUnless(importlib.util.find_spec('amazonorders') and os.name == 'posix', 'requires pinned runtime and POSIX fixture storage')
+    @patch.dict(os.environ, {}, clear=True)
+    def test_raw_storage_failures_preserve_files_and_do_not_block_live_results(self):
+        for fault in ('scope', 'locked', 'unsupported', 'size_limit', 'write'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory, ExitStack() as patches:
+                raw_path = Path(directory) / 'raw.json'
+                session, calls = self.payment_session([self.payment_page([self.payment_row()])])
+                cache = bridge.RawPaymentCache(str(raw_path),
+                    '/different/config.yml' if fault == 'scope' else '/safe/config.yml', session.config, 10)
+                cache.access([])
+                before = raw_path.read_bytes()
+                if fault == 'locked':
+                    patches.enter_context(patch('fcntl.lockf', side_effect=BlockingIOError('private-lock-details')))
+                elif fault == 'unsupported':
+                    patches.enter_context(patch.dict(sys.modules, {'fcntl': None}))
+                elif fault == 'size_limit':
+                    patches.enter_context(patch.object(bridge.RawPaymentCache, 'LIMIT', 200))
+                elif fault == 'write':
+                    original = bridge.RawPaymentCache.access
+                    def failing_write(cache, incoming=None):
+                        if incoming:
+                            raise OSError('private-storage-details')
+                        return original(cache, incoming)
+                    patches.enter_context(patch.object(bridge.RawPaymentCache, 'access', failing_write))
+                patches.enter_context(patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('Live network forbidden')))
+                code, output, errors, _ = self.run_bridge(
+                    {dt.date.today().year: [Order('113-8849250-2919462', dt.date.today(), 17.29)]},
+                    arguments=['--transaction-evidence', '--capture-mode', 'first_page', '--raw-payment-cache', str(raw_path)],
+                    payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(0, code, errors)
+                self.assertEqual({'orders': 'success', 'payments': 'partial'}, root['outcomes'])
+                self.assertEqual('loaded', root['payment_capture']['health'])
+                self.assertEqual(-1729, root['orders'][0]['payment_events'][0]['signed_cents'])
+                self.assertTrue(root['orders'][0]['payment_events'][0]['complete'])
+                self.assertEqual(1, len(calls))
+                self.assertEqual(1, errors.count('Amazon raw payment cache unavailable'))
+                self.assertNotIn('private-', errors)
+                self.assertEqual(before, raw_path.read_bytes())
 
     def test_browser_login_requires_terminal_and_reviewed_dependencies_before_session_access(self):
         for terminal, browser_version in [(False, "1.65.2"), (True, "1.54.0"), (True, None)]:

@@ -71,6 +71,10 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
     private static void logDiagnostics(String stderr) {
         stderr.readLines().take(5000).each { line ->
             if (line.length() > 1024) return
+            if (line == 'Amazon raw payment cache unavailable; continuing retrieval without raw recording.') {
+                logger.warn(line)
+                return
+            }
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
                 if (d.operation == 'authentication_required') {

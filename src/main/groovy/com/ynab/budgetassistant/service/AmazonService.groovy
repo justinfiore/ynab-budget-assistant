@@ -43,7 +43,7 @@ class AmazonService {
     private void recordLoadResult(PythonAmazonOrderFetcher fetcher, AmazonRetrievalResult result) {
         if (fetcher.transactionLoadFailure) {
             cooldown.failed()
-        } else if (result.paymentsStatus == 'success') {
+        } else if (result.paymentsUsable) {
             cooldown.recovered()
         }
     }

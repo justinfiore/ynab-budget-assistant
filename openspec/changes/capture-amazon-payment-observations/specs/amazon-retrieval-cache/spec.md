@@ -35,6 +35,13 @@ Qualified live facts SHALL retain precedence within source-date retention and co
 
 ## ADDED Requirements
 
+### Requirement: Raw diagnostic storage cannot block independent retrieval
+During live retrieval, unavailable raw-cache storage SHALL disable raw recording for that run and emit a fixed safe warning, without discarding independently qualified order or payment results. Unsafe or incompatible files SHALL remain untouched. Session cleanup SHALL cover raw-cache initialization. Offline replay SHALL fail when its required raw cache is unavailable.
+
+#### Scenario: Optional raw storage fails before or during acquisition
+- **WHEN** raw-cache access fails because of incompatible scope, unsafe storage, lock contention, size limits, write failure or unsupported platform APIs
+- **THEN** retrieval continues without further raw-cache attempts in that run, while payment qualification and all financial safeguards remain unchanged
+
 ### Requirement: Observation retention remains scoped and bounded
 Observation storage SHALL preserve source/account scope, bounded provenance and ambiguity. It SHALL use existing source-date retention and reject undated, invalid or future dates. A versioned payment format SHALL make incompatible readers fail closed; backward-compatible payment-cache readers SHALL NOT be required. Existing cache safety, disable/disposal and dry-run protections SHALL apply; journal/cooldown formats SHALL remain unchanged.
 

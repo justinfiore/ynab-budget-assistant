@@ -210,16 +210,17 @@ class AmazonLoadCooldown_UT extends Specification {
         true     | 'invalid'                                                                                                                             | 0    | false
     }
 
-    def 'first-page selection honors active cooldown and does not implement unapproved partial recovery'() {
+    def 'healthy live first-page recovery resets failures without bypassing cooldown or dry run'() {
         given:
         cooldown().failed()
         byte[] before = Files.readAllBytes(cooldown().path)
         config.amazonTransactionEvidenceEnabled = true
         config.amazonPaymentCaptureMode = mode
+        config.dryRun = dryRun
         Map row = BridgeFixture.observation(stop_reason:reason)
-        Map root = BridgeFixture.envelope(outcomes:[orders:'success', payments:'partial'], payment_observations:[row])
-        root.payment_capture += [mode:mode, page_count:1, validated_rows:1, coverage:'partial',
-            observed_start:row.date, observed_end:row.date, terminal_stage:stage, stop_reason:reason, health:health]
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success', payments:'partial'], payment_observations:empty ? [] : [row])
+        root.payment_capture += [mode:mode, page_count:1, validated_rows:empty ? 0 : 1, coverage:'partial',
+            observed_start:empty ? null : row.date, observed_end:empty ? null : row.date, terminal_stage:stage, stop_reason:reason, health:health]
         def runner = Mock(ProcessRunner)
         def service = new AmazonService(config, new PythonAmazonOrderFetcher(config, runner), cooldown(start.plusSeconds(offset)))
 
@@ -230,21 +231,28 @@ class AmazonLoadCooldown_UT extends Specification {
         (offset == 0 ? 0 : 1) * runner.run(_, _, _) >> new ProcessResult(
             exit == 0 ? ProcessResult.Status.SUCCESS : ProcessResult.Status.NON_ZERO_EXIT, exit,
             new ObjectMapper().writeValueAsString(root), '')
-        records.collectMany { it.paymentObservations }.size() == (offset == 0 || exit == 3 ? 0 : 1)
+        records.collectMany { it.paymentObservations }.size() == (offset == 0 || exit == 3 || empty ? 0 : 1)
         if (exit == 4) {
             assert readRecord().consecutive_count == 2
+        } else if (cleared) {
+            assert !Files.exists(cooldown().path)
+            cooldown(start.plusSeconds(offset + 60)).failed()
+            assert readRecord().consecutive_count == 1
+            assert readRecord().expires_at == start.plusSeconds(offset + 3660).toString()
         } else {
             assert Arrays.equals(before, Files.readAllBytes(cooldown().path))
         }
 
         where:
-        mode | offset | stage | health | reason | exit
-        'first_page' | 0 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
-        'first_page' | 3600 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0
-        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'schema_failure' | 0
-        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'transport_failure' | 0
-        'first_page' | 3600 | 'global_bootstrap' | 'auth_required' | 'authentication' | 3
-        'history' | 3600 | 'global_continuation' | 'load_failed' | 'load_failure' | 4
+        mode | offset | stage | health | reason | exit | dryRun | empty | cleared
+        'first_page' | 0 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0 | false | false | false
+        'first_page' | 3600 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0 | false | false | true
+        'first_page' | 3600 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0 | false | true | true
+        'first_page' | 3600 | 'global_bootstrap' | 'loaded' | 'intentional_first_page' | 0 | true | false | false
+        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'schema_failure' | 0 | false | false | false
+        'first_page' | 3600 | 'global_bootstrap' | 'unavailable' | 'transport_failure' | 0 | false | false | false
+        'first_page' | 3600 | 'global_bootstrap' | 'auth_required' | 'authentication' | 3 | false | false | false
+        'history' | 3600 | 'global_continuation' | 'load_failed' | 'load_failure' | 4 | false | false | false
     }
 
     def 'resumed failure extends from fetch start and the next recovery resets the schedule'() {

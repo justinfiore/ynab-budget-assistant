@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Resume only after a successful transactions load
-After expiry, normal retrieval SHALL resume without a probe. Qualified v3 live health SHALL control recovery independently of coverage; healthy intentional first-page capture MAY clear cooldown. Confirmed load failure SHALL extend it despite earlier rows. Detection, one-refresh limits, schedule and safety gates SHALL remain. Cached replay, orders-only success and disabled payments SHALL NOT clear cooldown.
+After expiry, normal retrieval SHALL resume without a probe. Qualified v3 live health SHALL control recovery independently of coverage; healthy intentional first-page capture SHALL clear cooldown and reset the failure count. Confirmed load failure SHALL extend it despite earlier rows. Detection, one-refresh limits, schedule and safety gates SHALL remain. Cached replay, orders-only success and disabled payments SHALL NOT clear cooldown.
 
 #### Scenario: The resumed fetch loads transactions
 - **WHEN** normal retrieval completes with qualified requested payment history
@@ -11,7 +11,7 @@ After expiry, normal retrieval SHALL resume without a probe. Qualified v3 live h
 
 #### Scenario: Healthy first-page mode intentionally stops
 - **WHEN** explicitly selected first-page mode obtains recognized authenticated payments data without any attempted-request failure
-- **THEN** terminal health may clear expired cooldown while coverage remains explicitly partial and order-ledger completeness remains unproven
+- **THEN** terminal health clears the expired cooldown record and resets the failure count while coverage remains explicitly partial and order-ledger completeness remains unproven
 
 #### Scenario: The resumed fetch returns a qualified empty ledger
 - **WHEN** a recognized authenticated terminal response explicitly reports empty history

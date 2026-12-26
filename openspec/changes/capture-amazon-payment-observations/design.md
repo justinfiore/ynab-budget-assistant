@@ -70,7 +70,7 @@ Justin explicitly authorized first-page payment matching in the continuation thr
 
 Known competing observations must participate in rejection: competing equal-value candidates, contradictory card/status or multi-order evidence cannot disappear to make the order-only path look unique. Do not double-count a corroborating copy when equality is actually established; uncertain overlap blocks the affected association instead of inventing equality. Test this at the public enrichment boundary.
 
-Qualified first-page events may use the existing order-backed allocation alternative only when its independent accounting requirements hold. Preserve exact amount, mapped account, date, uniqueness, gift/reward, fresh-parent, ownership and journal guards. Pending and ambiguous rows do not create matching events. First-page events create no complete-ledger cache markers. Cooldown recovery remains separately unapproved.
+Qualified first-page events may use the existing order-backed allocation alternative only when its independent accounting requirements hold. Preserve exact amount, mapped account, date, uniqueness, gift/reward, fresh-parent, ownership and journal guards. Pending and ambiguous rows do not create matching events. First-page events create no complete-ledger cache markers. Healthy live first-page cooldown recovery was separately approved on December 26.
 
 ## Expose the failed stage without exposing account data
 
@@ -78,7 +78,7 @@ Record global/order-ledger bootstrap/continuation, method, status, recognized HT
 
 ## Review recovery separately from completeness
 
-Preserve exact refresh-required detection and progressive backoff. The proposed v3 rule permits a deliberately healthy first-page capture to clear expired cooldown while still reporting partial coverage; this rule remains pending explicit approval. A later attempted request's recognized load failure wins over earlier rows and extends backoff. Authentication, schema or transport failure cannot clear it. Cache replay, orders-only success and disabled payments cannot clear it.
+Preserve exact refresh-required detection and progressive backoff. A deliberately healthy live first-page capture clears expired cooldown and resets the failure count while still reporting partial coverage, under Justin's December 26 approval. A later attempted request's recognized load failure wins over earlier rows and extends backoff. Authentication, schema or transport failure cannot clear it. Cache replay, orders-only success and disabled payments cannot clear it.
 
 Active cooldown, manual disable and unsafe state/locks remain stronger gates. No setting change bypasses them. Dry-run may preview allowed live/cached observations but cannot change caches, cooldown, journals, credentials or YNAB. Walmart and Sheetz remain independent.
 

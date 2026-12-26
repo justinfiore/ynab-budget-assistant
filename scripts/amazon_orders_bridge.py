@@ -154,6 +154,17 @@ class PaymentCapture:
                          order_ledgers_complete=False, terminal_stage="not_requested",
                          stop_reason="not_requested", health="unavailable" if requested else "not_requested")
 
+    def cache_raw(self, rows):
+        if getattr(self, 'raw_cache', None) is None:
+            return
+        try:
+            self.raw_cache.access(rows)
+        except Exception:
+            # Diagnostic storage must not prevent independent acquisition. Leave
+            # unsafe/incompatible files untouched and stop recording for this run.
+            self.raw_cache = None
+            print('Amazon raw payment cache unavailable; continuing retrieval without raw recording.', file=sys.stderr)
+
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
             raise CaptureStopped("time_budget")
@@ -458,7 +469,7 @@ def payment_history(session, days, order_id=None, replay_rows=None):
                 raise CaptureStopped("schema_failure")
             # Save unchanged JSON records before normalizing any financial facts.
             if self.layout == 'json' and replay_rows is None and getattr(capture, 'raw_cache', None):
-                capture.raw_cache.access(records)
+                capture.cache_raw(records)
             fields = dict.fromkeys(('date_missing', 'date_invalid', 'date_future', 'amount_missing',
                 'amount_invalid', 'currency_unknown', 'currency_unsupported', 'status_missing',
                 'status_unrecognized', 'method_missing', 'method_invalid', 'digits_missing',
@@ -1262,13 +1273,13 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
     capture = capture or PaymentCapture(look_back_days, requested=transaction_evidence)
     session.bridge_capture = capture
     config = session.config
-    if getattr(capture, 'raw_cache_settings', None):
-        path, retention = capture.raw_cache_settings
-        capture.raw_cache = RawPaymentCache(path, config_path, config, retention, account_only)
-        capture.raw_cache.access([])  # Validate storage and expire records before any network request.
     orders_class = getattr(importlib.import_module("amazonorders.orders"), "AmazonOrders")
     auth_errors = importlib.import_module("amazonauth.exception")
     try:
+        if getattr(capture, 'raw_cache_settings', None):
+            path, retention = capture.raw_cache_settings
+            capture.raw_cache = RawPaymentCache(path, config_path, config, retention, account_only)
+            capture.cache_raw([])  # Validate/prune optional storage before acquisition.
         capture.auth_stage = 'session_login'
         session.login()
         orders = orders_class(session, config=config)

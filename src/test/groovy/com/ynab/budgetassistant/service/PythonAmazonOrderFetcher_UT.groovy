@@ -219,6 +219,8 @@ class PythonAmazonOrderFetcher_UT extends Specification {
             diagnostic + [location:'https://private-url'], diagnostic + [structure:diagnostic.structure + [secret:'private-body']],
             diagnostic + [structure:diagnostic.structure + [data:'private-body']], diagnostic + [structure:diagnostic.structure + [data:10001]]]
         String stderr = candidates.collect { new ObjectMapper().writeValueAsString(it) }.join('\n')
+        String cacheWarning = 'Amazon raw payment cache unavailable; continuing retrieval without raw recording.'
+        stderr += '\n' + cacheWarning + '\n' + cacheWarning + ' private-path'
         def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
 
         when:
@@ -227,6 +229,7 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         then:
         def messages = appender.list*.formattedMessage
         messages.count { it.startsWith('Amazon payment request:') } == 1
+        messages.count { it == cacheWarning } == 1
         messages.any { it.contains('operation=parse_page error=AmazonAuthError location=payments') && it.contains('alerts=2') }
         !messages.join('\n').contains('private-')
 
