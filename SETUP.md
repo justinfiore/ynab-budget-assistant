@@ -256,13 +256,19 @@ Amazon will grant payment access. Complete any requested password/OTP prompts be
 retrying retrieval. If the session cannot be restored, choose email/CSV mode rather
 than repeatedly raising timeouts or resetting cooldowns.
 
-Failures report a safe stage and reason on stderr: configuration, existing-session
+Manual login prints human-readable messages by default. Add `--debug` to either
+login command to include the bridge's bounded, safe JSON diagnostics on stderr.
+This flag is rejected outside manual login and never enables upstream debug logs,
+page snapshots, HAR files or traces. Scheduled retrieval diagnostics are unchanged.
+Normal login skips diagnostic-only browser page probes.
+
+Failures report a safe stage on stderr: configuration, existing-session
 verification, sign-in, browser startup/challenge, final verification, or saving.
 Exit 3 means recognized authentication/challenge requirements remain; exit 1 means
 the operation failed or verification was inconclusive. No exception text, response
 HTML, credentials, cookie values, or token-bearing URLs are included in these diagnostics.
 
-Browser login also emits bounded JSON progress records distinguishing navigation,
+With `--debug`, browser login also emits bounded JSON progress records distinguishing navigation,
 challenge-content waiting, challenge-URL waiting, cookie transfer failures, and the
 return to requests. Records include elapsed time, request/error/block counts, the
 last HTTP status, and boolean page indicators. Page probes have a one-second timeout
@@ -308,7 +314,7 @@ the configured Amazon HTTPS origin before credentials are filled; once filling
 begins, all cross-host traffic is blocked for that browser context. Initial and
 final URLs and requests-based credential submissions also remain origin-restricted.
 The browser result alone never authorizes saving cookies: a separate requests-based
-order-history check must succeed. Diagnostics emit browser start, sign-in start,
+order-history check must succeed. With `--debug`, diagnostics emit browser start, sign-in start,
 and one summary per successful cycle, with destination details (including HTTP
 method, never request bodies) only in the summary or a failure. A failure still
 identifies its exact stage. Redirect diagnostics include allowed/blocked counts

@@ -742,11 +742,12 @@ def verify_order_session(session):
     return True
 
 
-def manual_login(config_path, browser_login=False, fresh=False):
+def manual_login(config_path, browser_login=False, fresh=False, debug=False):
     session = None
     stage = 'configuration'
     try:
         session = create_session(config_path, interactive=True, browser_login=browser_login)
+        session.bridge_login_debug = debug
         print('Amazon login cookie file: ' + json.dumps(session.config.cookie_jar_path), file=sys.stderr)
         stage = 'verify_existing'
         verified = False
@@ -817,7 +818,12 @@ def manual_login(config_path, browser_login=False, fresh=False):
                             diagnostic['redirect'] = 'same_origin_other'
                     except ValueError:
                         pass  # Malformed URLs stay classified; never log their text.
-        print(json.dumps(diagnostic), file=sys.stderr)
+        if debug:
+            print(json.dumps(diagnostic), file=sys.stderr)
+        else:
+            detail = f"HTTP {status}" if isinstance(status, int) else error_kind
+            print(f"Amazon login failed during {browser_stage or stage} ({detail}). "
+                  'Use --debug with the same login command for safe diagnostic details.', file=sys.stderr)
         print('Amazon login did not complete; saved cookies were not replaced. Payment access was not checked.',
               file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE if isinstance(error, LoginRequired) else 1
@@ -910,6 +916,8 @@ def browser_auth_forms(config, session_class, origin):
             self._credentials_entered = False
 
             def diagnostic(event, inspect_page=False):
+                if not getattr(self.amazon_session, 'bridge_login_debug', False):
+                    return
                 # Keep stage failures precise, but print destination details only
                 # once per browser cycle rather than on every transition.
                 summary = event == 'failed' or self.amazon_session.bridge_browser_stage == 'browser_cookie_transfer'
@@ -1491,9 +1499,12 @@ def main(argv=None):
     mode.add_argument("--browser-login", action="store_true", help="Manual login with fixed Chromium ACIC/JS handlers and cross-host HTTPS challenge resources.")
     mode.add_argument('--replay-payments', action='store_true', help='Offline parser report from raw cache; no login, network or cache writes.')
     parser.add_argument("--fresh-login", action="store_true", help="With a login mode, skip session reuse and sign in with fresh in-memory cookies; preserve the saved file on failure.")
+    parser.add_argument('--debug', action='store_true', help='With a login mode, emit safe structured diagnostics; never enable upstream page or credential logging.')
     args = parser.parse_args(argv)
     if args.fresh_login and not (args.login or args.browser_login):
         parser.error('--fresh-login requires --login or --browser-login')
+    if args.debug and not (args.login or args.browser_login):
+        parser.error('--debug requires --login or --browser-login')
     previous_logging_level = logging.root.manager.disable
     logging.disable(logging.CRITICAL)  # Upstream diagnostics can include account/page data.
     try:
@@ -1515,7 +1526,7 @@ def main(argv=None):
                           'use the environment installed from requirements-amazon-browser.txt.', file=sys.stderr)
                     return 1
         if args.login or args.browser_login:
-            return manual_login(args.config_path, args.browser_login, args.fresh_login)
+            return manual_login(args.config_path, args.browser_login, args.fresh_login, args.debug)
         if args.look_back_days <= 0:
             raise ValueError("look-back-days must be positive")
         if args.replay_payments:

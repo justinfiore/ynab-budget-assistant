@@ -511,6 +511,7 @@ class BridgeTests(unittest.TestCase):
                         code = bridge.main(['--config-path', config_path, mode,
                                             *(['--fresh-login'] if name == 'fresh' else [])])
                     self.assertEqual(expected, code, errors.getvalue())
+                    self.assertFalse(any(line.startswith('{') for line in errors.getvalue().splitlines()))
                     self.assertEqual(posts, sum(request.method == 'POST' for request in requests))
                     self.assertFalse(any('/yourpayments/' in request.url for request in requests))
                     with open(cookie_path) as cookies:
@@ -527,11 +528,14 @@ class BridgeTests(unittest.TestCase):
                     for secret in ('stale-private-cookie', 'newer-private-cookie', 'fixture-password', 'private-token'):
                         self.assertNotIn(secret, output.getvalue() + errors.getvalue())
 
-    def test_fresh_login_cannot_enable_authentication_in_scheduled_mode(self):
-        with patch.object(bridge, 'create_session', side_effect=AssertionError('session accessed')), \
-                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-            bridge.main(['--config-path', 'unused.yml', '--fresh-login'])
-        self.assertEqual(2, error.exception.code)
+    def test_login_flags_are_rejected_outside_manual_login(self):
+        for flag in ('--fresh-login', '--debug'):
+            for mode in ([], ['--preflight'], ['--replay-payments']):
+                with self.subTest(flag=flag, mode=mode), \
+                        patch.object(bridge, 'create_session', side_effect=AssertionError('session accessed')), \
+                        redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    bridge.main(['--config-path', 'unused.yml', flag, *mode])
+                self.assertEqual(2, error.exception.code)
 
     @unittest.skipUnless(importlib.util.find_spec('amazonorders'), 'install the reviewed requirements lock')
     def test_checkpoint_continues_with_guarded_amazon_requests(self):
@@ -685,7 +689,7 @@ class BridgeTests(unittest.TestCase):
                         patch.object(session, 'login'), \
                         patch('requests.adapters.HTTPAdapter.send', autospec=True, side_effect=network), \
                         redirect_stdout(output), redirect_stderr(errors):
-                    code = bridge.main(['--config-path', config_path, '--login', '--fresh-login'])
+                    code = bridge.main(['--config-path', config_path, '--login', '--fresh-login', '--debug'])
                 self.assertNotEqual(0, code)
                 self.assertEqual([session.config.constants.SESSION_CHECK_URL], calls)
                 diagnostic = next(json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{'))
@@ -786,7 +790,11 @@ class BridgeTests(unittest.TestCase):
                  ("ACIC", ["--browser-login"], "http://www.amazon.com/steal", 1),
                  ("ACIC", ["--browser-login"], "https://www.amazon.com:8443/steal", 1),
                  ("ACIC", ["--browser-login"], "redirect", 1)]
-        for challenge, arguments, blocked, expected in cases:
+        debug_cases = len(cases)
+        cases += [("JS", ["--browser-login"], None, 0),
+                  ("JS", ["--browser-login"], "content_timeout", 1)]
+        for index, (challenge, arguments, blocked, expected) in enumerate(cases):
+            debug = index < debug_cases and bool(arguments)
             with self.subTest(challenge=challenge, arguments=arguments, blocked=blocked), tempfile.TemporaryDirectory() as directory:
                 config_path = os.path.join(directory, "config.yml")
                 cookie_path = os.path.join(directory, "cookies.json")
@@ -939,12 +947,27 @@ class BridgeTests(unittest.TestCase):
                         patch.object(bridge.getpass, "getpass", return_value="fixture-password"), \
                         redirect_stdout(output), redirect_stderr(errors):
                     code = bridge.main(["--config-path", config_path, *arguments,
+                                        *(['--debug'] if debug else []),
                                         *(['--fresh-login'] if password_case else [])])
                     self.assertEqual(expected, code, errors.getvalue())
                     self.assertEqual(env, dict(os.environ))
                     diagnostics = [json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{')]
                     browser_diagnostics = [entry for entry in diagnostics if entry.get('operation') == 'browser_login']
                     self.assertLessEqual(len(browser_diagnostics), 3)
+                    if index >= debug_cases:
+                        self.assertEqual([], diagnostics)
+                        self.assertFalse(any(call.kwargs.get('timeout') == 1000
+                                             for call in page.wait_for_function.call_args_list))
+                        self.assertNotIn('private-', errors.getvalue())
+                        self.assertNotIn('fixture-password', errors.getvalue())
+                        if expected == 0:
+                            self.assertIn('order-history session verified and saved', output.getvalue())
+                            self.assertTrue(os.path.exists(cookie_path))
+                        else:
+                            self.assertIn('Use --debug', errors.getvalue())
+                            self.assertIn('saved cookies were not replaced', errors.getvalue())
+                            self.assertFalse(os.path.exists(cookie_path))
+                        continue
                     if password_case:
                         # Browser sign-in must not refetch its result via requests.
                         self.assertFalse(any('/refreshed' in request.url for request in sent))
@@ -1053,6 +1076,7 @@ class BridgeTests(unittest.TestCase):
                 with open(cookie_path, 'w') as cookies:
                     cookies.write('{}')
                 session = bridge.create_session(config_path, interactive=True, browser_login=True)
+                session.bridge_login_debug = True
                 form = next(form for form in session.auth_forms if type(form).__name__ == 'BrowserJSForm')
                 form.amazon_session = session
                 last = Response()
