@@ -791,9 +791,33 @@ def manual_login(config_path, browser_login=False, fresh=False):
         if browser_stage == 'browser_start':
             reason = 'browser_sandbox_unavailable' if 'No usable sandbox' in str(error) else 'browser_start_failed'
         response = getattr(error, 'response', None)
+        verifying = stage in ('verify_existing', 'verify_final')
+        if response is None and verifying:
+            response = getattr(getattr(session, 'last_response', None), 'response', None)
         status = getattr(response, 'status_code', None)
-        print(json.dumps(dict(operation='login', stage=browser_stage or stage, reason=reason,
-                              error_kind=error_kind, status=status if isinstance(status, int) else None)), file=sys.stderr)
+        diagnostic = dict(operation='login', stage=browser_stage or stage, reason=reason,
+                          error_kind=error_kind, status=status if isinstance(status, int) else None)
+        if verifying:
+            diagnostic['redirect'] = 'unavailable' if response is None else 'none'
+            if isinstance(status, int) and 300 <= status < 400:
+                diagnostic['redirect'] = 'missing_location'
+                if response.headers.get('Location'):
+                    diagnostic['redirect'] = 'invalid_location'
+                    try:
+                        destination = urlsplit(urljoin(response.url, response.headers['Location']))
+                        origin = urlsplit(session.config.constants.BASE_URL)
+                        if (destination.scheme != 'https' or destination.username is not None or
+                                destination.password is not None or destination.port not in (None, 443)):
+                            diagnostic['redirect'] = 'unsafe_destination'
+                        elif destination.hostname != origin.hostname:
+                            diagnostic['redirect'] = 'cross_origin'
+                        elif destination.path.startswith('/ap/signin'):
+                            diagnostic['redirect'] = 'same_origin_signin'
+                        else:
+                            diagnostic['redirect'] = 'same_origin_other'
+                    except ValueError:
+                        pass  # Malformed URLs stay classified; never log their text.
+        print(json.dumps(diagnostic), file=sys.stderr)
         print('Amazon login did not complete; saved cookies were not replaced. Payment access was not checked.',
               file=sys.stderr)
         return LOGIN_REQUIRED_EXIT_CODE if isinstance(error, LoginRequired) else 1

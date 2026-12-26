@@ -646,6 +646,59 @@ class BridgeTests(unittest.TestCase):
                     self.assertNotIn("JBSWY3DPEHPK3PXP", errors.getvalue())
 
     @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
+    @patch.dict(os.environ, {}, clear=True)
+    def test_login_verification_reports_status_and_safe_redirect_without_saving_cookies(self):
+        from requests import Response
+
+        cases = [(429, None, 'none'), (503, None, 'none'),
+                 (302, None, 'missing_location'),
+                 (302, '/ap/signin?private-query', 'same_origin_signin'),
+                 (307, '/private-path?private-query#private-fragment', 'same_origin_other'),
+                 (302, 'https://www.amazon.com:443/private-path', 'same_origin_other'),
+                 (302, 'https://collector.invalid/private-path', 'cross_origin'),
+                 (302, 'http://www.amazon.com/private-path', 'unavailable'),
+                 (302, 'https://www.amazon.com:8443/private-path', 'unsafe_destination'),
+                 (302, 'https://private-user:private-pass@www.amazon.com/', 'unsafe_destination')]
+        for status, location, classification in cases:
+            with self.subTest(status=status, location=location), tempfile.TemporaryDirectory() as directory:
+                config_path = os.path.join(directory, 'config.yml')
+                cookie_path = Path(directory) / 'cookies.json'
+                cookie_path.write_text('{}')
+                with open(config_path, 'w') as config:
+                    json.dump(dict(cookie_jar_path=str(cookie_path), username='fixture@example.invalid',
+                                   password='fixture-password'), config)
+                session = bridge.create_session(config_path, interactive=True)
+                calls = []
+
+                def network(adapter, request, **kwargs):
+                    calls.append(request.url)
+                    response = Response()
+                    response.status_code, response.url, response.request = status, request.url, request
+                    response._content = b'private-page-content'
+                    if location:
+                        response.headers['Location'] = location
+                    return response
+
+                output, errors = io.StringIO(), io.StringIO()
+                before = cookie_path.stat().st_mtime_ns
+                with patch.object(bridge, 'create_session', return_value=session), \
+                        patch.object(session, 'login'), \
+                        patch('requests.adapters.HTTPAdapter.send', autospec=True, side_effect=network), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    code = bridge.main(['--config-path', config_path, '--login', '--fresh-login'])
+                self.assertNotEqual(0, code)
+                self.assertEqual([session.config.constants.SESSION_CHECK_URL], calls)
+                diagnostic = next(json.loads(line) for line in errors.getvalue().splitlines() if line.startswith('{'))
+                self.assertEqual('verify_final', diagnostic['stage'])
+                self.assertEqual(None if classification == 'unavailable' else status, diagnostic['status'])
+                self.assertEqual(classification, diagnostic['redirect'])
+                self.assertEqual('', output.getvalue())
+                self.assertNotIn('private-', errors.getvalue())
+                self.assertNotIn('collector.invalid', errors.getvalue())
+                self.assertEqual('{}', cookie_path.read_text())
+                self.assertEqual(before, cookie_path.stat().st_mtime_ns)
+
+    @unittest.skipUnless(importlib.util.find_spec("amazonorders"), "install the reviewed requirements lock")
     def test_bodyless_redirects_cannot_escape_the_selected_region(self):
         from requests import Response
 
