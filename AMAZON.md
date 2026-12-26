@@ -13,7 +13,7 @@ and no transaction form or JSON, the bridge repeats the request once. If that
 page persists on global payment retrieval, it reports `transaction_load_failure`,
 retains earlier independently qualified facts, and updates payment cooldown.
 A per-order refresh-required failure permits bounded best-effort continuation:
-stop after five refresh-required ledger failures per run, prioritizing qualified global payment evidence.
+stop at the configured refresh-required ledger failure limit (default five), prioritizing qualified global payment evidence.
 Other ledger failures stop remaining ledger requests. Neither creates or extends cooldown. This is distinct from authentication,
 an empty qualified result, and other retrieval errors. It does not
 confirm account throttling and adds no Wallet request or recovery probe.
@@ -205,7 +205,8 @@ Existing optional manual browser login is not a payment collector or fallback.
 `history` preserves form and JSON continuation, inclusive date bounds, the 20-page
 per-history limit and 200-detail budget. After global pagination, per-order ledgers
 are best-effort: prioritize orders with qualified global payment events and stop
-after five refresh-required ledger failures per run. Successful ledgers neither
+at `retailers.amazon.transaction_evidence.ledger_failure_limit` refresh-required
+ledger failures per run (default `5`, positive whole number). Successful ledgers neither
 consume nor reset this budget; a failed order including its refresh counts once.
 Only the exact refresh-required failure permits moving to another order before
 that limit; other failures stop remaining ledgers. Existing page/time bounds

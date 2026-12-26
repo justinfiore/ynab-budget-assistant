@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Refresh once, then back off
-The importer SHALL repeat the exact refresh-required payment request at most once with the same pagination input. A repeated named global failure SHALL stop payment requests and update payment backoff. Named ledger failures permit continuation until five have occurred in the run, without starting or extending payment backoff. Successful ledgers neither consume nor reset that budget. Other ledger failures SHALL stop remaining ledgers. Earlier qualified facts SHALL remain available in a validated partial result.
+The importer SHALL repeat the exact refresh-required payment request at most once with the same pagination input. A repeated named global failure SHALL stop payment requests and update payment backoff. Named ledger failures permit continuation up to `ledger_failure_limit` (default 5), without affecting payment backoff. Successes neither consume nor reset that budget. Other ledger failures SHALL stop remaining ledgers. Earlier qualified facts SHALL remain available in a validated partial result.
 
 #### Scenario: The repeated request loads transactions
 - **WHEN** the single repeat returns a recognized qualified response
@@ -19,7 +19,7 @@ The importer SHALL repeat the exact refresh-required payment request at most onc
 
 #### Scenario: The repeated ledger request fails the same way
 - **WHEN** a per-order repeat again matches the named failure
-- **THEN** another order ledger may be attempted before five named ledger failures have occurred, earlier evidence remains usable and this optional failure does not create or extend cooldown
+- **THEN** another order ledger may be attempted before the configured failure limit is reached, earlier evidence remains usable and this optional failure does not create or extend cooldown
 
 ### Requirement: Persist progressive backoff across restarts
 Order and payment retrieval SHALL have separate owner-only atomic cooldown records that survive hourly process restarts. A source's first qualifying failure SHALL wait one hour; consecutive failures without successful live source evidence SHALL double the delay up to the positive configured cap, default 48 hours. The pre-existing payment cooldown SHALL retain its count and expiry on upgrade. Cooldowns SHALL NOT change manual enablement or enrichment intent.

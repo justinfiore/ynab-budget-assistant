@@ -2251,6 +2251,37 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual('failure_budget', policies[-1]['reason'])
         self.assertEqual(7, policies[-1]['attempts'])
 
+    def test_configured_ledger_failure_limit_reaches_requested_boundary(self):
+        today = dt.date.today()
+        for limit in (1, 30):
+            with self.subTest(limit=limit):
+                numbers = [f'113-{i:07}-1234567' for i in range(limit + 3)]
+                # A success before and between failures must not consume/reset the budget.
+                pages = [self.payment_page([]), self.payment_page([]), bridge.TransactionLoadFailure()]
+                if limit > 1:
+                    pages += [self.payment_page([])] + [bridge.TransactionLoadFailure() for _ in range(limit - 1)]
+                session, calls = self.payment_session(pages)
+                code, output, diagnostics, _ = self.run_bridge(
+                    {today.year: [Order(number, today, 17.29) for number in numbers]},
+                    ['--transaction-evidence', '--ledger-failure-limit', str(limit)], payment_session=session)
+                root = json.loads(output)
+                self.assertEqual(0, code)
+                self.assertEqual(len(pages), len(calls))
+                self.assertEqual('partial', root['outcomes']['payments'])
+                policies = [json.loads(line) for line in diagnostics.splitlines() if line.startswith('{') and json.loads(line).get('operation') == 'ledger_policy']
+                self.assertEqual(limit, len(policies))
+                self.assertEqual(limit, policies[-1]['load_failures'])
+                self.assertEqual(limit, policies[-1]['limit'])
+                self.assertEqual('failure_budget', policies[-1]['reason'])
+
+    def test_invalid_ledger_limit_fails_before_runtime_or_network(self):
+        for limit in ('0', '-1', '1.5', 'true', '2147483648'):
+            with self.subTest(limit=limit), patch.object(bridge, 'verify_runtime') as runtime, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    bridge.main(['--config-path', 'unused', '--ledger-failure-limit', limit])
+                self.assertEqual(2, error.exception.code)
+                runtime.assert_not_called()
+
     def test_v4_capture_bound_retains_only_previously_accepted_page_events(self):
         pages = []
         for index in range(5):

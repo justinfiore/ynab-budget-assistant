@@ -13,7 +13,7 @@ class ConfigSchema {
     static final Map RETAILERS = [
         amazon:[enabled:Boolean, email:String, email_password:String, forward_from_address:String, csv_file_path:String,
             order_fetcher:String, enrichment:String, journal_file:String, payment_accounts:Map,
-            categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean, capture_mode:String], refund_email_evidence:[enabled:Boolean],
+            categorization:CATEGORIZATION, transaction_evidence:[enabled:Boolean, capture_mode:String, ledger_failure_limit:Integer], refund_email_evidence:[enabled:Boolean],
             transaction_load_backoff:[max_hours:Integer], cache:[enabled:Boolean, retention_days:Integer],
             python:[executable:String, bridge_script:String, config_path:String, include_household_orders:Boolean,
                 timeout_seconds:Number, max_output_bytes:Number], imap_host:String, imap_port:Number],
@@ -71,6 +71,10 @@ class ConfigSchema {
             throw new IllegalArgumentException('retailers.amazon.transaction_evidence.capture_mode must be history or first_page')
         }
         def cache = config.retailers?.amazon?.cache
+        if (evidence instanceof Map && evidence.containsKey('ledger_failure_limit') &&
+            (!(evidence.ledger_failure_limit instanceof Integer) || evidence.ledger_failure_limit <= 0)) {
+            throw new IllegalArgumentException('retailers.amazon.transaction_evidence.ledger_failure_limit must be a positive whole number')
+        }
         if (cache instanceof Map) {
             if (cache.containsKey('enabled') && !(cache.enabled instanceof Boolean)) {
                 throw new IllegalArgumentException('retailers.amazon.cache.enabled must be boolean')

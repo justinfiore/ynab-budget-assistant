@@ -43,6 +43,7 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                                 '--config-path', config.amazonPythonConfigPath,
                                 '--look-back-days', String.valueOf(config.lookBackDays),
                                 '--capture-mode', config.amazonPaymentCaptureMode,
+                                '--ledger-failure-limit', String.valueOf(config.amazonLedgerFailureLimit),
                                 '--timeout-seconds', String.valueOf(config.amazonPythonTimeoutSeconds)]
         if (!config.amazonPythonIncludeHouseholdOrders) command.add('--account-only')
         if (!ordersRequested) command.add('--skip-orders')
@@ -87,8 +88,9 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
                                        'transport_failure','schema_failure','time_budget','page_budget','repeated_cursor',
                                        'missing_cursor','unordered_history']) ||
                         !(d.attempts instanceof Integer) || d.attempts < 1 || d.attempts > 4000 ||
-                        !(d.load_failures instanceof Integer) || d.load_failures < 0 || d.load_failures > 5 || d.load_failures > d.attempts ||
-                        !(d.limit instanceof Integer) || d.limit != 5 || !(d.qualified_global instanceof Boolean) ||
+                        !(d.limit instanceof Integer) || d.limit <= 0 ||
+                        !(d.load_failures instanceof Integer) || d.load_failures < 0 || d.load_failures > d.limit || d.load_failures > d.attempts ||
+                        !(d.qualified_global instanceof Boolean) ||
                         d.cooldown != 'unchanged') return
                     logger.warn('Amazon ledger policy: action={} reason={} attempts={} load_failures={} limit={} qualified_global={} cooldown={}',
                         d.action, d.reason, d.attempts, d.load_failures, d.limit, d.qualified_global, d.cooldown)

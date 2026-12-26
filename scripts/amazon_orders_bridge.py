@@ -144,7 +144,8 @@ class RawPaymentCache:
 class PaymentCapture:
     """Account-local observations, never authoritative events or raw response data."""
 
-    def __init__(self, days, mode="history", requested=True, timeout=300):
+    def __init__(self, days, mode="history", requested=True, timeout=300, ledger_failure_limit=5):
+        self.ledger_failure_limit = ledger_failure_limit
         self.deadline = time.monotonic() + max(0, timeout - min(5, timeout / 5))
         self.observations = {}
         self.histories = {}
@@ -1484,14 +1485,14 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         ledger_error = error
                         if isinstance(error, TransactionLoadFailure):
                             ledger_load_failures += 1
-                        ledger_stopped = stopped or not isinstance(error, TransactionLoadFailure) or ledger_load_failures >= 5
+                        ledger_stopped = stopped or not isinstance(error, TransactionLoadFailure) or ledger_load_failures >= capture.ledger_failure_limit
                         payment_failed = True
                         outcomes['payments'] = 'partial' if capture.observations or capture.acquisition['payments']['successful'] else 'failed'
                         charges = [e for e in retained_events(capture, number) if e['order_id'] == number]
                         print(json.dumps(dict(operation='ledger_policy', action='stop' if ledger_stopped else 'continue_bounded',
-                                              reason='failure_budget' if ledger_load_failures >= 5 else capture.acquisition['payments']['failure'],
+                                              reason='failure_budget' if ledger_load_failures >= capture.ledger_failure_limit else capture.acquisition['payments']['failure'],
                                               attempts=ledger_attempts, load_failures=ledger_load_failures,
-                                              limit=5, qualified_global=number in qualified_orders, cooldown='unchanged')), file=sys.stderr)
+                                              limit=capture.ledger_failure_limit, qualified_global=number in qualified_orders, cooldown='unchanged')), file=sys.stderr)
                 # A single charge in each source can corroborate despite date
                 # differences. Never collapse repeated occurrences within a source.
                 observed_charges = [e for e in observed if (e["signed_cents"] or 0) < 0]
@@ -1600,6 +1601,7 @@ def main(argv=None):
     parser.add_argument("--transaction-evidence", action="store_true", help="Retrieve bounded payment events in this authenticated session.")
     parser.add_argument('--skip-orders', action='store_true', help='Do not request order lists, details, or payment-driven detail backfill.')
     parser.add_argument("--capture-mode", choices=("history", "first_page"), default="history")
+    parser.add_argument('--ledger-failure-limit', type=int, default=5, help='Stop ledger requests after this many refresh-required failures; successes do not count.')
     parser.add_argument("--timeout-seconds", type=int, default=300, help="Hard caller budget; reserve time for result serialization.")
     parser.add_argument('--raw-payment-cache', help='Protected raw JSON transaction cache; no page-level auth or cursor tokens.')
     parser.add_argument('--cache-retention-days', type=int, default=10, help='Expire raw rows by source date, matching the parsed cache.')
@@ -1611,6 +1613,8 @@ def main(argv=None):
     parser.add_argument("--fresh-login", action="store_true", help="With a login mode, skip session reuse and sign in with fresh in-memory cookies; preserve the saved file on failure.")
     parser.add_argument('--debug', action='store_true', help='With a login mode, emit safe structured diagnostics; never enable upstream page or credential logging.')
     args = parser.parse_args(argv)
+    if not 1 <= args.ledger_failure_limit <= 2147483647:
+        parser.error('--ledger-failure-limit must be a positive 32-bit whole number')
     if args.fresh_login and not (args.login or args.browser_login):
         parser.error('--fresh-login requires --login or --browser-login')
     if args.debug and not (args.login or args.browser_login):
@@ -1658,7 +1662,7 @@ def main(argv=None):
             return 0
         outcomes = {'orders': 'success', 'payments': 'success' if args.transaction_evidence else 'not_requested'}
         cancellations = {}
-        capture = PaymentCapture(args.look_back_days, args.capture_mode, args.transaction_evidence, args.timeout_seconds)
+        capture = PaymentCapture(args.look_back_days, args.capture_mode, args.transaction_evidence, args.timeout_seconds, args.ledger_failure_limit)
         if args.raw_payment_cache and args.transaction_evidence:
             capture.raw_cache_settings = (args.raw_payment_cache, args.cache_retention_days)
         history = load_history(args.config_path, args.look_back_days, args.account_only, args.transaction_evidence, outcomes, cancellations, capture, args.skip_orders)

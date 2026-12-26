@@ -115,6 +115,7 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         given:
         config.amazonTransactionEvidenceEnabled = true
         config.amazonPaymentCaptureMode = mode
+        config.amazonLedgerFailureLimit = 30
         Map row = BridgeFixture.observation(stop_reason:reason, order_ids:[orderId])
         Map capture = BridgeFixture.envelope().payment_capture + [mode:mode, page_count:1, validated_rows:1,
             observed_start:row.date, observed_end:row.date, coverage:'partial', terminal_stage:stage, health:health, stop_reason:reason]
@@ -126,7 +127,8 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         def result = new PythonAmazonOrderFetcher(config, runner).fetchOutcomes()
 
         then:
-        1 * runner.run({ it.contains('--capture-mode') && it.contains(mode) && it.contains('--timeout-seconds') && !it.contains('--outcomes-v2') }, _, _) >>
+        1 * runner.run({ it.contains('--capture-mode') && it.contains(mode) && it.contains('--timeout-seconds') &&
+            it[it.indexOf('--ledger-failure-limit') + 1] == '30' && !it.contains('--outcomes-v2') }, _, _) >>
             new ProcessResult(exit == 0 ? ProcessResult.Status.SUCCESS : ProcessResult.Status.NON_ZERO_EXIT, exit, payload, '')
         result.paymentsStatus == 'partial'
         result.observations == [row]
@@ -271,9 +273,10 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         Map diagnostic = [operation:'ledger_policy',action:'continue_bounded',reason:'load_failure',
                           attempts:1,load_failures:1,limit:5,qualified_global:true,cooldown:'unchanged']
         def candidates = [diagnostic, diagnostic + [action:'stop',reason:'failure_budget',attempts:7,load_failures:5],
+            diagnostic + [action:'stop',reason:'failure_budget',attempts:42,load_failures:30,limit:30],
             diagnostic + [reason:'private-reason'], diagnostic + [secret:'private-body'],
             diagnostic + [load_failures:6], diagnostic + [load_failures:2], diagnostic + [attempts:0], diagnostic + [attempts:1.5],
-            diagnostic + [qualified_global:'private-value'], diagnostic + [limit:6],
+            diagnostic + [qualified_global:'private-value'], diagnostic + [limit:0],
             diagnostic + [cooldown:'private-state']]
         String stderr = candidates.collect { new ObjectMapper().writeValueAsString(it) }.join('\n')
         def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
@@ -283,9 +286,10 @@ class PythonAmazonOrderFetcher_UT extends Specification {
 
         then:
         def messages = appender.list*.formattedMessage
-        messages.count { it.startsWith('Amazon ledger policy:') } == 2
+        messages.count { it.startsWith('Amazon ledger policy:') } == 3
         messages.any { it.contains('action=continue_bounded reason=load_failure attempts=1 load_failures=1 limit=5') }
         messages.any { it.contains('action=stop reason=failure_budget attempts=7 load_failures=5 limit=5') }
+        messages.any { it.contains('attempts=42 load_failures=30 limit=30') }
         !messages.join('\n').contains('private-')
 
         cleanup:

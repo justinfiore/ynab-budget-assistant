@@ -83,19 +83,23 @@ Qualified Approved payments SHALL use the same event representation in both mode
 - **THEN** further Amazon requests stop, earlier independently qualified events remain usable through a complete validated envelope, failed-response data adds no authority, and the partial failure remains explicit
 
 ### Requirement: Per-order ledger verification is best effort
-Global pagination SHALL be independent of best-effort ledgers. Prioritize qualified global-payment orders and stop after five refresh-required ledger failures per run. Only that exact failure permits continuation before the limit; other failures SHALL stop remaining ledgers. Existing page/time limits and the single refresh SHALL apply. Ledger failures SHALL NOT discard earlier qualified facts or extend cooldown. Failed/unattempted ledgers SHALL remain incomplete.
+Global pagination SHALL be independent of best-effort ledgers. Prioritize qualified global-payment orders and enforce `ledger_failure_limit` (default 5). Only refresh-required failures permit continuation before the limit; other failures SHALL stop remaining ledgers. Existing page/time limits and the single refresh SHALL apply. Ledger failures SHALL NOT discard qualified facts or extend cooldown. Failed/unattempted ledgers SHALL remain incomplete.
 
 #### Scenario: First order ledger fails after global pages succeed
 - **WHEN** global payment pages qualify and the first order ledger returns a recognized load failure
-- **THEN** global events remain available for guarded matching and caching, later ledgers may be requested before the five-failure budget is exhausted, no payment cooldown count is incremented, and diagnostics report bounded continuation or budget exhaustion
+- **THEN** global events remain available for guarded matching and caching, later ledgers may be requested before the configured failure budget is exhausted, no payment cooldown count is incremented, and diagnostics report bounded continuation or budget exhaustion
 
 #### Scenario: Some ledgers complete before another fails
 - **WHEN** earlier per-order requests qualify and a subsequent ledger fails
 - **THEN** retained facts and independently established earlier coverage remain distinguishable from the incomplete ledger, with no fabricated overall completeness
 
 #### Scenario: The failure budget is exhausted despite intervening successes
-- **WHEN** five order ledgers have failed with the named refresh-required error, with any number of successful ledgers between them
+- **WHEN** the configured number of order ledgers have failed with the named refresh-required error, with any number of successful ledgers between them
 - **THEN** no further ledger is requested, each failed order including its refresh counts once, successes neither consume nor reset the budget, earlier qualified facts survive, and safe diagnostics report the partial budget stop without creating cooldown
+
+#### Scenario: Configure a ledger failure budget
+- **WHEN** `retailers.amazon.transaction_evidence.ledger_failure_limit` is omitted or set to a positive 32-bit whole number
+- **THEN** omission uses 5, an explicit value is passed to the bridge and enforced, and diagnostics report the actual limit; zero, negative, fractional, null and nonnumeric values are rejected before requests
 
 ### Requirement: Payment diagnostics identify the failed stage privately
 Diagnostics SHALL identify transport, global/order-ledger bootstrap/continuation phase, method, status, recognized layout, bounded row counts and terminal reason. They SHALL omit raw page/JSON bodies, credentials, cookies, tokens, cursors, URL queries, order/payment identifiers and purchase contents. Default operation SHALL NOT retain HAR, traces or screenshots.

@@ -32,6 +32,7 @@ retailers:
     # transaction_evidence:
     #   enabled: false  # Default true ONLY in Python mode; explicit true elsewhere requires Python settings
     #   capture_mode: "history"  # history (default) or first_page; same requests fetcher, no alternate method
+    #   ledger_failure_limit: 5  # Positive whole number; only refresh-required ledger failures consume it
     # first_page skips payment continuation, order ledgers and payment-only detail backfill.
     # Qualified partial events remain usable after later handled failures, without claiming complete history.
     cache:
