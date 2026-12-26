@@ -40,6 +40,10 @@ The collector SHALL normalize bounded recognized rows into observations with sig
 - **WHEN** some rows parse and others lack required financial facts
 - **THEN** bounded safe observations may remain available, rejected-row counts are recorded, and the retrieval does not certify a complete ledger by omitting the malformed rows
 
+#### Scenario: An HTML ledger contains a refund and a purchase
+- **WHEN** otherwise qualified rows use exact `Refund: Order #<id>` and `Order #<id>` link labels with matching status blocks and order-reference URLs
+- **THEN** the parser retains both signed events, requires a positive USD amount for the labelled refund, rejects unknown label variants and mismatched references, and keeps explicitly Pending rows non-authoritative
+
 ### Requirement: Coverage requires positive source evidence
 The collector SHALL report requested scope, observed date bounds, page count, terminal stage, stop reason and coverage independently of event qualification. Global coverage SHALL NOT establish lifetime order-ledger completeness. Only recognized terminal evidence or a validated traversal covering the inclusive requested range SHALL establish coverage. Caps, stalls, missing selectors and isolated old rows SHALL remain partial or unknown.
 
@@ -79,15 +83,19 @@ Qualified Approved payments SHALL use the same event representation in both mode
 - **THEN** further Amazon requests stop, earlier independently qualified events remain usable through a complete validated envelope, failed-response data adds no authority, and the partial failure remains explicit
 
 ### Requirement: Per-order ledger verification is best effort
-Global payment pagination SHALL be independent of subsequent per-order ledger verification. The first ledger failure SHALL stop remaining ledger attempts for the run without discarding qualified earlier order/payment facts or creating/extending payment cooldown. Only independently completed and reconciled ledgers may establish complete coverage; a failed or unattempted ledger SHALL remain incomplete.
+Global pagination SHALL be independent of best-effort ledgers. Prioritize qualified global-payment orders and stop after five refresh-required ledger failures per run. Only that exact failure permits continuation before the limit; other failures SHALL stop remaining ledgers. Existing page/time limits and the single refresh SHALL apply. Ledger failures SHALL NOT discard earlier qualified facts or extend cooldown. Failed/unattempted ledgers SHALL remain incomplete.
 
 #### Scenario: First order ledger fails after global pages succeed
 - **WHEN** global payment pages qualify and the first order ledger returns a recognized load failure
-- **THEN** global events remain available for guarded matching and caching, later ledgers are not requested, no payment failure count is incremented, and diagnostics report the ledger stop
+- **THEN** global events remain available for guarded matching and caching, later ledgers may be requested before the five-failure budget is exhausted, no payment cooldown count is incremented, and diagnostics report bounded continuation or budget exhaustion
 
 #### Scenario: Some ledgers complete before another fails
 - **WHEN** earlier per-order requests qualify and a subsequent ledger fails
 - **THEN** retained facts and independently established earlier coverage remain distinguishable from the incomplete ledger, with no fabricated overall completeness
+
+#### Scenario: The failure budget is exhausted despite intervening successes
+- **WHEN** five order ledgers have failed with the named refresh-required error, with any number of successful ledgers between them
+- **THEN** no further ledger is requested, each failed order including its refresh counts once, successes neither consume nor reset the budget, earlier qualified facts survive, and safe diagnostics report the partial budget stop without creating cooldown
 
 ### Requirement: Payment diagnostics identify the failed stage privately
 Diagnostics SHALL identify transport, global/order-ledger bootstrap/continuation phase, method, status, recognized layout, bounded row counts and terminal reason. They SHALL omit raw page/JSON bodies, credentials, cookies, tokens, cursors, URL queries, order/payment identifiers and purchase contents. Default operation SHALL NOT retain HAR, traces or screenshots.

@@ -80,6 +80,20 @@ class PythonAmazonOrderFetcher implements AmazonOrderFetcher {
             }
             try {
                 Map d = objectMapper.readerFor(Map).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(line)
+                if (d.operation == 'ledger_policy') {
+                    if (d.keySet() != (['operation','action','reason','attempts','load_failures','limit','qualified_global','cooldown'] as Set) ||
+                        !(d.action in ['stop','continue_bounded']) ||
+                        !(d.reason in ['failure_budget','load_failure','authentication','rate_limited','source_failure',
+                                       'transport_failure','schema_failure','time_budget','page_budget','repeated_cursor',
+                                       'missing_cursor','unordered_history']) ||
+                        !(d.attempts instanceof Integer) || d.attempts < 1 || d.attempts > 4000 ||
+                        !(d.load_failures instanceof Integer) || d.load_failures < 0 || d.load_failures > 5 || d.load_failures > d.attempts ||
+                        !(d.limit instanceof Integer) || d.limit != 5 || !(d.qualified_global instanceof Boolean) ||
+                        d.cooldown != 'unchanged') return
+                    logger.warn('Amazon ledger policy: action={} reason={} attempts={} load_failures={} limit={} qualified_global={} cooldown={}',
+                        d.action, d.reason, d.attempts, d.load_failures, d.limit, d.qualified_global, d.cooldown)
+                    return
+                }
                 if (d.operation == 'order_failure') {
                     if (d.keySet() != (['operation','stage','reason','error_kind','status','prior_success'] as Set) ||
                         !(d.stage in ['order_list','order_detail']) || !(d.prior_success instanceof Boolean) ||

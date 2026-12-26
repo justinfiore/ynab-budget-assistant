@@ -12,8 +12,9 @@ If an existing transactions request returns HTTP 200 with the exact alerts
 and no transaction form or JSON, the bridge repeats the request once. If that
 page persists on global payment retrieval, it reports `transaction_load_failure`,
 retains earlier independently qualified facts, and updates payment cooldown.
-A per-order ledger failure instead ends remaining best-effort ledger verification
-without creating or extending cooldown. This is distinct from authentication,
+A per-order refresh-required failure permits bounded best-effort continuation:
+stop after five refresh-required ledger failures per run, prioritizing qualified global payment evidence.
+Other ledger failures stop remaining ledger requests. Neither creates or extends cooldown. This is distinct from authentication,
 an empty qualified result, and other retrieval errors. It does not
 confirm account throttling and adds no Wallet request or recovery probe.
 
@@ -203,8 +204,15 @@ Existing optional manual browser login is not a payment collector or fallback.
 
 `history` preserves form and JSON continuation, inclusive date bounds, the 20-page
 per-history limit and 200-detail budget. After global pagination, per-order ledgers
-are best-effort: the first ledger failure stops remaining ledgers without discarding
-earlier evidence or starting/extending payment cooldown. `first_page` reads only the global payments
+are best-effort: prioritize orders with qualified global payment events and stop
+after five refresh-required ledger failures per run. Successful ledgers neither
+consume nor reset this budget; a failed order including its refresh counts once.
+Only the exact refresh-required failure permits moving to another order before
+that limit; other failures stop remaining ledgers. Existing page/time bounds
+and the single refresh remain unchanged. Safe `ledger_policy` diagnostics explain
+continuation, failure stops and budget exhaustion without order identifiers.
+Earlier evidence survives, failed/unattempted ledgers remain incomplete, and ledger
+failures never start/extend payment cooldown. `first_page` reads only the global payments
 bootstrap, skipping payment continuation, order-ledger fan-out and payment-driven
 old-order detail backfill. Independent order retrieval still runs. A recognized
 first page reports partial capture even when explicit terminal data proves global
@@ -371,6 +379,11 @@ references block financial authority. Qualified forms require complete row cover
 one signed-dollar amount and masked payment identity per row, one matching order
 link/reference, known status text, and valid pagination controls. Pending form
 rows remain incomplete payment competitors, not completed-payment authority.
+The exact HTML link labels `Order #<id>` and `Refund: Order #<id>` are recognized;
+the surrounding status block must match the link label or explicitly say `Pending`.
+Refund-labelled rows require a positive USD amount and retain their credit sign.
+Unknown prefixes, mismatched links and negative or zero labelled refunds remain
+unqualified; the refund label alone does not prove bank settlement.
 Unknown or empty forms remain unqualified. Amazon's exact HTTP-success error page
 asking to refresh gets at most one refresh per history retrieval, preserving any
 pagination input. Persistent errors still block payment completeness; an error

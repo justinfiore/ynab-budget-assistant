@@ -1639,6 +1639,31 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([-1729], [r['signed_cents'] for r in session.bridge_capture.rows()])
         self.assertEqual('pending', session.bridge_capture.rows()[0]['status'])
 
+        # Observed ledger variant: the prefix is inside the nested order link.
+        # A refund and purchase remain distinct signed events for the same order.
+        refund = row.replace('Order #' + number, 'Refund: Order #' + number).replace('-$17.29', '$3.41')
+        session.post = lambda *args, **kwargs: response(html.replace(row, refund + row))
+        session.bridge_capture = bridge.PaymentCapture(30)
+        events = bridge.payment_history(session, 30, number)
+        self.assertEqual([341, -1729], [e['signed_cents'] for e in events])
+        self.assertTrue(all(e['complete'] for e in events))
+        self.assertEqual([number, number], [e['order_id'] for e in events])
+        self.assertEqual(0, session.bridge_capture.data['rejected_rows'])
+
+        pending_refund = pending.replace('Order #' + number, 'Refund: Order #' + number).replace('-$17.29', '$3.41')
+        session.post = lambda *args, **kwargs: response(pending_refund)
+        session.bridge_capture = bridge.PaymentCapture(30)
+        self.assertEqual([], bridge.payment_history(session, 30, number))
+        self.assertEqual('pending', session.bridge_capture.rows()[0]['status'])
+
+        for bad_refund in [refund.replace('$3.41', '-$3.41'), refund.replace('$3.41', '$0.00'),
+                           refund.replace('Refund: ', 'Reversed: '), refund.replace('Refund: ', 'Pending Refund: '),
+                           refund.replace('orderID=' + number, 'orderID=114-1111111-2222222')]:
+            session.post = lambda *args, **kwargs: response(html.replace(row, bad_refund + row))
+            session.bridge_capture = bridge.PaymentCapture(30)
+            with self.assertRaises(bridge.CaptureStopped):
+                bridge.payment_history(session, 30, number)
+
         invalid = [html.replace('-$17.29', '-$17.29 CAD'),
                    html.replace('Visa ****1234', 'Visa ending 1234'),
                    html.replace('Order #' + number, 'Order #' + number + ' and 114-1111111-2222222'),
@@ -1695,6 +1720,8 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual([number, "114-1111111-2222222"], self.details)
                 failed_url = config.constants.TRANSACTION_HISTORY_URL + ("?transactionTag=" + number if failing_history else "")
                 expected_urls = ([config.constants.TRANSACTION_HISTORY_URL] if failing_history else []) + [failed_url] * 2
+                if failing_history:
+                    expected_urls += [config.constants.TRANSACTION_HISTORY_URL + '?transactionTag=114-1111111-2222222'] * 2
                 self.assertEqual(expected_urls, [url for url, _ in calls])
                 self.assertEqual(calls[-2], calls[-1])
                 network.assert_not_called()
@@ -2138,7 +2165,10 @@ class BridgeTests(unittest.TestCase):
     def test_v4_ledger_failure_retains_earlier_complete_ledger_and_refund_then_stops(self):
         today = dt.date.today()
         numbers = ['113-8849250-2919462', '114-1111111-2222222', '115-1111111-2222222']
-        for failure in [bridge.TransactionLoadFailure(), bridge.LoginRequired('private captcha'), ValueError('private schema')]:
+        throttled = self.payment_page([])
+        throttled.response.status_code = 429
+        for failure in [bridge.LoginRequired('private captcha'), ValueError('private schema'),
+                        bridge.CaptureStopped('transport_failure'), throttled]:
             with self.subTest(failure=type(failure).__name__):
                 session, calls = self.payment_session([self.payment_page([]),
                     self.payment_page([self.payment_row(), self.payment_row(formattedAmount='$3.00')]), failure])
@@ -2157,6 +2187,69 @@ class BridgeTests(unittest.TestCase):
                 self.assertTrue(all(e['complete'] for e in first['payment_events']))
                 self.assertFalse(root['orders'][1]['financial_evidence']['payments_complete'])
                 self.assertNotIn('private', output + diagnostics)
+
+    def test_ledger_load_failure_continues_with_priority_and_bounded_attempts(self):
+        today = dt.date.today()
+        numbers = [f'113-{i:07}-1234567' for i in range(7)]
+        def row(number):
+            return self.payment_row(orderData=[dict(orderDisplayString='Order #' + number)])
+        alert = '<div class="a-alert-container"><h4 class="a-alert-heading">Oops. Something went wrong.</h4><div class="a-alert-content">We encountered an error. Please refresh your page.</div></div>'
+        from bs4 import BeautifulSoup
+        error_page = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200),
+                                          parsed=BeautifulSoup(alert, 'html.parser'))
+        # Two later orders have global evidence: try them before the first order.
+        # The first preferred ledger fails, but the second must still qualify.
+        session, calls = self.payment_session([
+            self.payment_page([row(numbers[5]), row(numbers[6])]), error_page, error_page,
+            self.payment_page([row(numbers[6])]),
+            self.payment_page([row(numbers[0])]), self.payment_page([row(numbers[1])]),
+            self.payment_page([row(numbers[2])]), self.payment_page([row(numbers[3])]),
+            self.payment_page([row(numbers[4])])])
+        code, output, diagnostics, _ = self.run_bridge(
+            {today.year: [Order(number, today, 17.29) for number in numbers]},
+            ['--transaction-evidence'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual([numbers[5], numbers[5], numbers[6], *numbers[:5]],
+                         [url.split('transactionTag=')[1] for url, _ in calls[1:]])
+        orders = {o['order_number']: o for o in root['orders']}
+        self.assertTrue(orders[numbers[6]]['financial_evidence']['payments_complete'])
+        self.assertTrue(orders[numbers[6]]['payment_events'][0]['complete'])
+        self.assertFalse(orders[numbers[5]]['financial_evidence']['payments_complete'])
+        self.assertTrue(orders[numbers[4]]['financial_evidence']['payments_complete'])
+        self.assertEqual('partial', root['outcomes']['payments'])
+        self.assertFalse(root['payment_capture']['order_ledgers_complete'])
+        self.assertEqual('load_failure', root['payment_capture']['stop_reason'])
+        self.assertEqual('load_failure', root['acquisition']['payments']['failure'])
+        self.assertIn('continue_bounded', diagnostics)
+        self.assertNotIn('failure_budget', diagnostics)
+        self.assertNotIn(numbers[5], diagnostics)
+
+    def test_ledger_failure_budget_counts_failed_orders_not_successes_or_refresh_requests(self):
+        today = dt.date.today()
+        numbers = [f'113-{i:07}-1234567' for i in range(8)]
+        from bs4 import BeautifulSoup
+        alert = '<div class="a-alert-container"><h4 class="a-alert-heading">Oops. Something went wrong.</h4><div class="a-alert-content">We encountered an error. Please refresh your page.</div></div>'
+        error_page = types.SimpleNamespace(response=types.SimpleNamespace(status_code=200), parsed=BeautifulSoup(alert, 'html.parser'))
+        session, calls = self.payment_session([self.payment_page([]),
+            error_page, error_page, self.payment_page([]), error_page, error_page, self.payment_page([]),
+            error_page, error_page, error_page, error_page, error_page, error_page])
+        code, output, diagnostics, _ = self.run_bridge(
+            {today.year: [Order(number, today, 17.29) for number in numbers]},
+            ['--transaction-evidence'], payment_session=session)
+        root = json.loads(output)
+        self.assertEqual(0, code)
+        self.assertEqual(13, len(calls))  # global, five failed orders with refreshes, two successes
+        self.assertTrue(all(numbers[7] not in url for url, _ in calls))
+        self.assertEqual('partial', root['outcomes']['payments'])
+        self.assertEqual('load_failure', root['payment_capture']['stop_reason'])
+        self.assertFalse(root['payment_capture']['order_ledgers_complete'])
+        self.assertEqual('load_failure', root['acquisition']['payments']['failure'])
+        policies = [json.loads(line) for line in diagnostics.splitlines() if line.startswith('{') and json.loads(line).get('operation') == 'ledger_policy']
+        self.assertEqual([1, 2, 3, 4, 5], [p['load_failures'] for p in policies])
+        self.assertEqual(['continue_bounded'] * 4 + ['stop'], [p['action'] for p in policies])
+        self.assertEqual('failure_budget', policies[-1]['reason'])
+        self.assertEqual(7, policies[-1]['attempts'])
 
     def test_v4_capture_bound_retains_only_previously_accepted_page_events(self):
         pages = []

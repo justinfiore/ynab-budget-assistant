@@ -596,15 +596,21 @@ def payment_history(session, days, order_id=None, replay_rows=None):
                 references = sorted(set(re.findall(r'\b\d{3}-\d{7}-\d{7}\b', row.get_text(' ', strip=True))))
                 status = statuses[0].get_text(' ', strip=True) if len(statuses) == 1 else None
                 known = len(links) == len(references) == 1
+                label = links[0].get_text(strip=True) if len(links) == 1 else None
                 for link_tag in links:
                     link = urlsplit(link_tag.get('href', ''))
                     known = known and link.scheme in ('', 'https') and link.hostname in (None, 'www.amazon.com') and \
                         parse_qs(link.query).get(self.config.constants.ORDER_ID_QUERY_PARAM) == references and \
-                        link_tag.get_text(strip=True) == 'Order #' + references[0]
+                        label in ('Order #' + references[0], 'Refund: Order #' + references[0])
+                amount = amounts[0].get_text(strip=True) if len(amounts) == 1 else None
+                # Refund labels must describe credits, never authorize a purchase
+                # charge. Zero and malformed amounts still fail shared validation.
+                if known and label.startswith('Refund: '):
+                    known = bool(amount and re.fullmatch(r'\+?\$[0-9,]+\.[0-9]{2}(?: USD)?', amount))
                 method = re.fullmatch(r'([A-Za-z0-9 -]+) \*{4}(\d{4})', payments[0].get_text(strip=True)) if len(payments) == 1 else None
-                records.append(dict(formattedDate=dates.get(id(row)), formattedAmount=amounts[0].get_text(strip=True) if len(amounts) == 1 else None,
+                records.append(dict(formattedDate=dates.get(id(row)), formattedAmount=amount,
                     orderData=[dict(orderDisplayString='Order #' + number) for number in references],
-                    status='Pending' if status == 'Pending' and known else 'Completed' if known and status == 'Order #' + references[0] else None,
+                    status='Pending' if status == 'Pending' and known else 'Completed' if known and status == label else None,
                     paymentMethodDisplayStringData=dict(paymentMethodName=method[1] if method else None,
                         paymentMethodNumber=dict(lastDigits=method[2] if method else None))))
             return self._parse_transaction_list(records), cursor
@@ -1454,11 +1460,17 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                         except Exception as error:
                             stopped = acquisition_failure(capture, 'orders', 'order_detail', error)
                             outcomes['orders'] = 'partial' if any(value(o, 'order_placed_date') for o in by_id.values()) else 'failed'
-            for number, order in by_id.items():
+            qualified_orders = {e['order_id'] for e in recent if e['complete']}
+            ledger_attempts = 0
+            ledger_load_failures = 0
+            ledger_stopped = payment_failed
+            ledger_error = None
+            for number, order in sorted(by_id.items(), key=lambda entry: entry[0] not in qualified_orders):
                 observed = [e for e in recent if e["order_id"] == number]
                 charges = []
                 complete = False
-                if not stopped and not payment_failed and number in seen and capture.data['mode'] == 'history':
+                if not stopped and not ledger_stopped and number in seen and capture.data['mode'] == 'history':
+                    ledger_attempts += 1
                     try:
                         capture.auth_stage = 'order_payment_ledger'
                         ledger = payment_history(session, look_back_days, number)
@@ -1469,9 +1481,17 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                     except Exception as error:
                         stopped = acquisition_failure(capture, 'payments', 'ledger', error)
                         capture.failure(error)
+                        ledger_error = error
+                        if isinstance(error, TransactionLoadFailure):
+                            ledger_load_failures += 1
+                        ledger_stopped = stopped or not isinstance(error, TransactionLoadFailure) or ledger_load_failures >= 5
                         payment_failed = True
                         outcomes['payments'] = 'partial' if capture.observations or capture.acquisition['payments']['successful'] else 'failed'
                         charges = [e for e in retained_events(capture, number) if e['order_id'] == number]
+                        print(json.dumps(dict(operation='ledger_policy', action='stop' if ledger_stopped else 'continue_bounded',
+                                              reason='failure_budget' if ledger_load_failures >= 5 else capture.acquisition['payments']['failure'],
+                                              attempts=ledger_attempts, load_failures=ledger_load_failures,
+                                              limit=5, qualified_global=number in qualified_orders, cooldown='unchanged')), file=sys.stderr)
                 # A single charge in each source can corroborate despite date
                 # differences. Never collapse repeated occurrences within a source.
                 observed_charges = [e for e in observed if (e["signed_cents"] or 0) < 0]
@@ -1517,6 +1537,8 @@ def load_history(config_path, look_back_days, account_only=False, transaction_ev
                 else:
                     order.bridge_payment_events = combined
                     order.bridge_payments_complete = complete
+            if ledger_error is not None:
+                capture.failure(ledger_error)
             history = list(by_id.values())
             capture.data['order_ledgers_complete'] = not stopped and not skip_orders and not payment_failed and capture.data['mode'] == 'history' and all(value(o, 'bridge_payments_complete') is True for o in history if value(o, 'order_number') in seen)
         elif transaction_evidence:

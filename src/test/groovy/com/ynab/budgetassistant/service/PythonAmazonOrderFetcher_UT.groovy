@@ -262,6 +262,36 @@ class PythonAmazonOrderFetcher_UT extends Specification {
         logger.detachAppender(appender)
     }
 
+    def 'ledger decisions log bounded policy without forwarding private fields'() {
+        given:
+        Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
+        def appender = new ListAppender()
+        appender.start()
+        logger.addAppender(appender)
+        Map diagnostic = [operation:'ledger_policy',action:'continue_bounded',reason:'load_failure',
+                          attempts:1,load_failures:1,limit:5,qualified_global:true,cooldown:'unchanged']
+        def candidates = [diagnostic, diagnostic + [action:'stop',reason:'failure_budget',attempts:7,load_failures:5],
+            diagnostic + [reason:'private-reason'], diagnostic + [secret:'private-body'],
+            diagnostic + [load_failures:6], diagnostic + [load_failures:2], diagnostic + [attempts:0], diagnostic + [attempts:1.5],
+            diagnostic + [qualified_global:'private-value'], diagnostic + [limit:6],
+            diagnostic + [cooldown:'private-state']]
+        String stderr = candidates.collect { new ObjectMapper().writeValueAsString(it) }.join('\n')
+        def runner = Stub(ProcessRunner) { run(_, _, _) >> new ProcessResult(ProcessResult.Status.NON_ZERO_EXIT,1,'',stderr) }
+
+        when:
+        new PythonAmazonOrderFetcher(config,runner).fetchOutcomes()
+
+        then:
+        def messages = appender.list*.formattedMessage
+        messages.count { it.startsWith('Amazon ledger policy:') } == 2
+        messages.any { it.contains('action=continue_bounded reason=load_failure attempts=1 load_failures=1 limit=5') }
+        messages.any { it.contains('action=stop reason=failure_budget attempts=7 load_failures=5 limit=5') }
+        !messages.join('\n').contains('private-')
+
+        cleanup:
+        logger.detachAppender(appender)
+    }
+
     def 'payment field diagnostics accept only exact keys and bounded integer counts'() {
         given:
         Logger logger = (Logger) LoggerFactory.getLogger(PythonAmazonOrderFetcher)
