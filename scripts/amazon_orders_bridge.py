@@ -1050,7 +1050,8 @@ def browser_auth_forms(config, session_class, origin):
                         self.amazon_session.bridge_browser_stage = 'browser_context'
                         # Chromium's own traffic has a dead-end proxy; only the
                         # guarded driver fetches above can reach HTTPS origins.
-                        context = browser.new_context(service_workers="block", accept_downloads=False)
+                        context = browser.new_context(service_workers="block", accept_downloads=False,
+                                                      user_agent=config.constants.BASE_HEADERS.get('User-Agent'))
                         context.set_default_timeout(config.browser_timeout * 1000)
                         context.set_default_navigation_timeout(config.browser_timeout * 1000)
                         context.route_web_socket("**/*", lambda socket: socket.close())

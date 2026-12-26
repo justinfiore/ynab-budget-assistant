@@ -1005,10 +1005,13 @@ class BridgeTests(unittest.TestCase):
                 last = Response()
                 last.url = 'https://www.amazon.com/ap/signin'
                 fetched = []
+                user_agents = []
 
                 def fetch(client, url, **kwargs):
                     self.assertEqual('www.amazon.com', urlsplit(url).hostname)
                     self.assertEqual(0, kwargs['max_redirects'])
+                    headers_sent = {key.lower(): value for key, value in kwargs['headers'].items()}
+                    user_agents.append(headers_sent.get('user-agent'))
                     fetched.append((url, kwargs['method'], kwargs['data']))
                     path = urlsplit(url).path
                     headers = {'content-type': 'text/html; charset=utf-8'}
@@ -1046,6 +1049,7 @@ class BridgeTests(unittest.TestCase):
                         self.assertEqual(f'https://www.amazon.com/hop/{hops - 1}', response.response.url)
                         self.assertIn('Hello, Fixture', response.response.text)
                         self.assertEqual('kept', session.session.cookies.get('redirect-fixture'))
+                self.assertEqual({session.config.constants.BASE_HEADERS['User-Agent']}, set(user_agents))
                 # Browser redirects must preserve POST only for 307/308; never
                 # resend credentials to a forbidden destination at any hop.
                 submitted = next(item for item in fetched if urlsplit(item[0]).path == '/submit')
