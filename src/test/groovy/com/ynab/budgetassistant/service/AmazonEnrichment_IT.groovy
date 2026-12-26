@@ -24,6 +24,7 @@ class AmazonEnrichment_IT extends Specification {
     List<Map> writes = []
     List<List<Map>> batches = []
     List<String> requests = []
+    List<String> accountIds = ['account']
     int learningReads
     boolean loseResponse
     boolean failReadback
@@ -41,7 +42,7 @@ class AmazonEnrichment_IT extends Specification {
             requests << "${ex.requestMethod} ${path.replaceFirst('/transactions/.+', '/transactions/{id}')}".toString()
             Map response
             if (path == '/settings') response = [data:[settings:[currency_format:[iso_code:'USD']]]]
-            else if (path == '/accounts') response = [data:[accounts:[[id:'account',on_budget:true,closed:false,deleted:false]]]]
+            else if (path == '/accounts') response = [data:[accounts:accountIds.collect { [id:it,on_budget:true,closed:false,deleted:false] }]]
             else if (path == '/categories') response = [data:[category_groups:[[name:'Spending',categories:[[id:'e',name:'Electronics'],[id:'pets',name:'Pets']]]]]]
             else if (path == '/transactions' && ex.requestMethod == 'PATCH') {
                 List<Map> chunk = json.readValue(ex.requestBody,Map).transactions
@@ -1769,6 +1770,43 @@ Order #113-8849250-2919462
 
         where:
         [basis,change] << [['order','payment'],['corroborates','card','pending','unknown','multiple','equal_competitor','duplicates','missing_amount']].combinations()
+    }
+
+    def 'observation competition uses bank dates for #basis with #change'() {
+        given:
+        def order = basis == 'order' ? orderBased() : AmazonFixture.order()
+        order.orderDate = '2026-11-01'
+        if (basis == 'payment') order.paymentEvents = [AmazonFixture.event() + [date:'2026-11-01']]
+        if (basis == 'matching_dates') order.paymentEvents = [AmazonFixture.event() +
+            [date:'2026-10-20',matching_dates:['2026-11-01']]]
+        String bankDate = basis == 'order' ? '2026-11-06' : '2026-11-15'
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:bankDate]
+        accountIds << 'other-account'
+        config.amazonPaymentAccounts['python:visa:9876'] = 'other-account'
+        Map row = BridgeFixture.observation(order_ids:['999-1111111-2222222'], signed_cents:-6500L,
+            date:java.time.LocalDate.parse(bankDate).plusDays(offset).toString(), status:'pending')
+        if (change == 'different_account') row.payment_identity = 'python:visa:9876'
+        if (change == 'unmapped_account') row.payment_identity = 'python:visa:5555'
+        if (change == 'unknown_account') row.payment_identity = null
+        if (change == 'different_amount') row.signed_cents = -6400L
+        if (change == 'corroborates') row += [order_ids:[order.orderId],date:'2026-11-01',status:'settled']
+        order.paymentObservations = [row]
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == (veto ? 0 : 1)
+        result.preview.any { it.reason == 'conflicting_payment_observation' } == veto
+        if (!veto) assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+
+        where:
+        [basis, change, offset, veto] << ['order','payment','matching_dates'].collectMany { basis ->
+            [['pending',14,true],['pending',-14,true],['outside',15,false],['outside',-15,false],
+             ['different_account',14,false],['different_account',-14,false],
+             ['unmapped_account',14,true],['unknown_account',14,true],
+             ['different_amount',14,false],['corroborates',0,false]].collect { [basis] + it }
+        }
     }
 
     private static AmazonOrder orderBased() {

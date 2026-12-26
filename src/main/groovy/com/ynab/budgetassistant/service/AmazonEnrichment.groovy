@@ -190,9 +190,18 @@ class AmazonEnrichment {
                 Map compared = event?.order_id ? event : [order_id:order.orderId, date:order.orderDate,
                     signed_cents:tx.amount != null && tx.amount % 10 == 0 ? tx.amount.intdiv(10) : null,
                     payment_identity:order.financialEvidence.payment_identity, source:'order']
-                if (observations.any { row -> AmazonPaymentObservations.conflicts(row, compared) &&
-                    !events.any { it.order_id == compared.order_id && it.complete == true && !duplicated.contains(it.key) &&
-                        it.competition_only != true && AmazonPaymentObservations.corroborates(row, it) } }) {
+                if (observations.any { row ->
+                    // Same-order contradictions retain their existing rules. Other orders compete
+                    // within the bank transaction's window, not the selected payment's window.
+                    boolean conflict = row.order_ids.contains(compared.order_id) ?
+                        AmazonPaymentObservations.conflicts(row, compared) :
+                        row.signed_cents != null && row.signed_cents == compared.signed_cents && row.date != null &&
+                        Math.abs(ChronoUnit.DAYS.between(LocalDate.parse(row.date as String), LocalDate.parse(tx.date))) <= 14 &&
+                        (!config.amazonPaymentAccounts[row.payment_identity] ||
+                            config.amazonPaymentAccounts[row.payment_identity] == tx.account_id)
+                    conflict && !events.any { it.order_id == compared.order_id && it.complete == true && !duplicated.contains(it.key) &&
+                        it.competition_only != true && AmazonPaymentObservations.corroborates(row, it) }
+                }) {
                     stats.preview << [transaction_id:tx.id,reason:'conflicting_payment_observation']
                     return
                 }
