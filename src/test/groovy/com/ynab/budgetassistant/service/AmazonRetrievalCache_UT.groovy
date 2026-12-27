@@ -234,4 +234,94 @@ class AmazonRetrievalCache_UT extends Specification {
         replay[0].paymentEvents*.key == ['charge']
         replay[0].cachePaymentCoverage == false
     }
+
+    def 'partial snapshots retain multiplicity conflicts and provenance without creating payments or coverage'() {
+        given:
+        Map row = BridgeFixture.observation(multiplicity:2, ambiguous:true)
+        cache().assemble([python:[purchase()]], [], false, [:], ['python'] as Set, false, [], [row])
+        cache(day.plusSeconds(86400)).assemble([:], [], false, [:], ['python'] as Set, false, [],
+            [row + [multiplicity:1,ambiguous:false], row + [status:'pending',payment_identity:'python:visa:4321']])
+
+        when:
+        def replay = cache(day.plusSeconds(2 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false)
+        def observations = replay.collectMany { it.paymentObservations }
+
+        then:
+        observations.size() == 2
+        observations*.multiplicity == [2,2]
+        observations.every { it.ambiguous && it.date == '2026-12-09' }
+        replay.collectMany { it.paymentEvents }.empty
+        replay.find { it.orderId }.cachePaymentCoverage == false
+        !replay.find { it.orderId }.financialEvidence.payments_complete
+        new com.fasterxml.jackson.databind.ObjectMapper().readValue(new File(config.amazonJournalFile + '.payments-cache.json'), Map).records.values()*.payload*.kind == ['observation']
+    }
+
+    def 'different source occurrences and unidentified overlap remain ambiguous across reload'() {
+        given:
+        Map row = BridgeFixture.observation()
+        cache().assemble([:], [], false, [:], ['python'] as Set, false, [], [row + [source_id:'first']])
+        cache(day.plusSeconds(86400)).assemble([:], [], false, [:], ['python'] as Set, false, [], [row + [source_id:sourceId]])
+
+        expect:
+        def observations = cache(day.plusSeconds(2 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false).collectMany { it.paymentObservations }
+        observations.size() == 2
+        observations.every { it.ambiguous }
+
+        where:
+        sourceId << ['second', null]
+    }
+
+    def 'reobservation never extends expiry and undated future observations stay preview only'() {
+        given:
+        Map row = BridgeFixture.observation()
+        cache().assemble([:], [], false, [:], ['python'] as Set, false, [], [row, row + [date:null], row + [date:'2027-01-01']])
+        cache(day.plusSeconds(8 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false, [], [row])
+
+        expect:
+        cache(day.plusSeconds(8 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false).collectMany { it.paymentObservations }*.date == ['2026-12-09']
+        cache(day.plusSeconds(9 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false).empty
+    }
+
+    def 'partial contradictions revoke retained ledger authority across restart'() {
+        given:
+        Map event = payment() + [payment_identity:'python:visa:1234']
+        cache().assemble([python:[purchase()]], [event], true, [:], ['python'] as Set, true)
+        cache(day.plusSeconds(86400)).assemble([:], [], false, [:], ['python'] as Set, false, [],
+            [BridgeFixture.observation(payment_identity:'python:visa:4321')])
+
+        when:
+        def replay = cache(day.plusSeconds(2 * 86400)).assemble([:], [], false, [:], ['python'] as Set, false)
+
+        then:
+        replay.find { it.orderId }.cachePaymentCoverage == false
+        !replay.find { it.orderId }.financialEvidence.payments_complete
+        replay.collectMany { it.paymentEvents }*.key == ['charge']
+        replay.collectMany { it.paymentObservations }.size() == 1
+    }
+
+    def 'unsupported payment versions account changes and dry runs cannot overwrite observation cache'() {
+        given:
+        cache().assemble([:], [], false, [:], ['python'] as Set, false, [], [BridgeFixture.observation()])
+        def file = new File(config.amazonJournalFile + '.payments-cache.json')
+        def json = new com.fasterxml.jackson.databind.ObjectMapper()
+        Map document = json.readValue(file, Map)
+        if (mode == 'old') document.version = 1
+        if (mode == 'future') document.version = 3
+        file.bytes = json.writeValueAsBytes(document)
+        byte[] before = file.bytes
+        if (mode == 'account') config.amazonPythonConfigPath = 'another-account'
+        if (mode == 'dry') config.dryRun = true
+
+        when:
+        cache(day.plusSeconds(86400)).assemble([:], [], false, [:], ['python'] as Set, false, [],
+            [BridgeFixture.observation(status:'pending')])
+        def replay = cache().assemble([:], [], false, [:], ['python'] as Set, false)
+
+        then:
+        Arrays.equals(before, file.bytes)
+        replay.collectMany { it.paymentObservations }.size() == (mode == 'dry' ? 1 : 0)
+
+        where:
+        mode << ['old','future','account','dry']
+    }
 }

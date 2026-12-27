@@ -16,6 +16,7 @@ class AmazonLoadCooldown {
     private static final LOG = LoggerFactory.getLogger(AmazonLoadCooldown)
     private static final ObjectMapper JSON = new ObjectMapper()
     final Path path
+    final String source
     private final Configuration config
     private final Clock clock
     private final Instant started
@@ -23,11 +24,13 @@ class AmazonLoadCooldown {
     private Map record
     private boolean unsafe
 
-    AmazonLoadCooldown(Configuration config, Clock clock = Clock.systemUTC()) {
+    AmazonLoadCooldown(Configuration config, Clock clock = Clock.systemUTC(), String source = 'payments') {
+        if (!(source in ['orders', 'payments'])) throw new IllegalArgumentException('Unsupported cooldown source')
+        this.source = source
         this.config = config
         this.clock = clock
         this.started = clock.instant()
-        path = Paths.get(config.amazonJournalFile + '.load-cooldown').toAbsolutePath().normalize()
+        path = Paths.get(config.amazonJournalFile + (source == 'payments' ? '.load-cooldown' : '.orders-load-cooldown')).toAbsolutePath().normalize()
         readRecord()
     }
 
@@ -47,7 +50,7 @@ class AmazonLoadCooldown {
             if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
                 checkFile(path)
                 record = JSON.readValue(Files.readAllBytes(path), Map)
-                if (record.version != 1 || record.failure_class != 'transaction_load_failure' ||
+                if (record.version != 1 || record.failure_class != (source == 'payments' ? 'transaction_load_failure' : 'order_load_failure') ||
                     !(record.consecutive_count instanceof Integer) || record.consecutive_count < 1 ||
                     !Instant.parse(record.expires_at).isAfter(Instant.parse(record.started_at))) {
                     throw new IllegalStateException('Unsupported cooldown')
@@ -100,7 +103,7 @@ class AmazonLoadCooldown {
             return true
         }
         if (state == State.ACTIVE) {
-            LOG.info('Amazon transaction_load_failure active count={} expiry={}', record.consecutive_count, record.expires_at)
+            LOG.info('Amazon cooldown source={} reason={} active count={} expiry={}', source, record.failure_class, record.consecutive_count, record.expires_at)
             return true
         }
         false
@@ -115,23 +118,33 @@ class AmazonLoadCooldown {
     void beginFetch() { fetchStarted = clock.instant() }
 
     void failed() {
-        if (config.isDryRun() || unsafe) return
+        if (config.isDryRun() || unsafe) {
+            LOG.info('Amazon cooldown source={} action=unchanged reason={}; failure not persisted', source, unsafe ? 'unsafe_state' : 'dry_run')
+            return
+        }
         int count = ((record?.consecutive_count ?: 0) as int) + 1
         long hours = Math.min(1L << Math.min(count - 1, 31), config.amazonTransactionLoadBackoffMaxHours as long)
         Instant since = fetchStarted ?: started
-        Map next = [version:1, failure_class:'transaction_load_failure', consecutive_count:count,
+        Map next = [version:1, failure_class:source == 'payments' ? 'transaction_load_failure' : 'order_load_failure', consecutive_count:count,
                     started_at:since.toString(), expires_at:since.plusSeconds(hours * 3600).toString()]
         Files.createDirectories(path.parent)
         ProtectedJournal.atomic(path, JSON.writeValueAsBytes(next))
         record = next
-        LOG.warn('Amazon transaction_load_failure resumed fetch failed count={} expiry={}', count, next.expires_at)
+        LOG.warn('Amazon cooldown source={} action=increment reason={} prior_count={} count={} expiry={}', source, next.failure_class, count - 1, count, next.expires_at)
     }
 
     void recovered() {
-        if (config.isDryRun() || unsafe || !record) return
+        if (config.isDryRun() || unsafe) {
+            LOG.info('Amazon cooldown source={} action=unchanged reason={}; recovery not persisted', source, unsafe ? 'unsafe_state' : 'dry_run')
+            return
+        }
+        if (!record) {
+            LOG.info('Amazon cooldown source={} qualified live success resets failure history count=0 expiry=none', source)
+            return
+        }
         Files.delete(path)
-        LOG.info('Amazon transaction_load_failure resumed fetch recovered count={} expiry={}; cooldown cleared',
-            record.consecutive_count, record.expires_at)
+        LOG.info('Amazon cooldown source={} reason={} resumed fetch recovered count={} expiry={}; cooldown cleared',
+            source, record.failure_class, record.consecutive_count, record.expires_at)
         record = null
     }
 }

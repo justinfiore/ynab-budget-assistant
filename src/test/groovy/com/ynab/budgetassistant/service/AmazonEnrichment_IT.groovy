@@ -24,6 +24,7 @@ class AmazonEnrichment_IT extends Specification {
     List<Map> writes = []
     List<List<Map>> batches = []
     List<String> requests = []
+    List<String> accountIds = ['account']
     int learningReads
     boolean loseResponse
     boolean failReadback
@@ -41,7 +42,7 @@ class AmazonEnrichment_IT extends Specification {
             requests << "${ex.requestMethod} ${path.replaceFirst('/transactions/.+', '/transactions/{id}')}".toString()
             Map response
             if (path == '/settings') response = [data:[settings:[currency_format:[iso_code:'USD']]]]
-            else if (path == '/accounts') response = [data:[accounts:[[id:'account',on_budget:true,closed:false,deleted:false]]]]
+            else if (path == '/accounts') response = [data:[accounts:accountIds.collect { [id:it,on_budget:true,closed:false,deleted:false] }]]
             else if (path == '/categories') response = [data:[category_groups:[[name:'Spending',categories:[[id:'e',name:'Electronics'],[id:'pets',name:'Pets']]]]]]
             else if (path == '/transactions' && ex.requestMethod == 'PATCH') {
                 List<Map> chunk = json.readValue(ex.requestBody,Map).transactions
@@ -105,7 +106,60 @@ class AmazonEnrichment_IT extends Specification {
         }
     }
 
-    def 'delayed bank arrival uses cached evidence during cooldown in #mode mode with dry run #dry'() {
+    def 'qualified first-page events match through decoder service and cache without ledger completeness'() {
+        given:
+        config.amazonOrderFetcher = 'python'
+        config.amazonPaymentCaptureMode = 'first_page'
+        config.amazonTransactionEvidenceEnabled = true
+        config.amazonEnrichment = 'memo_only'
+        def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-20T12:00:00Z'), java.time.ZoneOffset.UTC)
+        Map event = AmazonFixture.event()
+        Map row = BridgeFixture.observation(order_ids:[AmazonFixture.ID], date:event.date,
+            signed_cents:event.signed_cents, status:status)
+        Map root = BridgeFixture.envelope(outcomes:[orders:'success',payments:'partial'], payment_observations:[row])
+        root.payment_capture += [mode:'first_page',health:'loaded',coverage:'partial',page_count:1,validated_rows:1,
+            stop_reason:'intentional_first_page',observed_start:row.date,observed_end:row.date]
+        root.orders = [[order_number:AmazonFixture.ID,order_placed_date:event.date,grand_total:65,
+            items:[[title:'Synthetic purchase',price:65,quantity:1]],
+            financial_evidence:[purchase_eligible:true,payments_complete:false],payment_events:[event]]]
+        def runner = Stub(ProcessRunner) {
+            run(_, _, _) >> new ProcessResult(ProcessResult.Status.SUCCESS,0,json.writeValueAsString(root),'')
+        }
+        def service = new AmazonService(config, new PythonAmazonOrderFetcher(config,runner), new AmazonLoadCooldown(config,clock),clock)
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+
+        when:
+        def orders = service.getOrders()
+        if (replay) {
+            def unavailable = Stub(PythonAmazonOrderFetcher) {
+                fetchOutcomes() >> new AmazonRetrievalResult('failed','failed',[])
+            }
+            orders = new AmazonService(config,unavailable,new AmazonLoadCooldown(config,clock),clock).getOrders()
+        }
+        def result = new AmazonEnrichment(config).process([transaction('tx')],orders,ynab,false)
+
+        then:
+        orders.collectMany { it.paymentEvents }.size() == (status == 'settled' ? 1 : 0)
+        !orders.any { it.financialEvidence.payments_complete == true || it.cachePaymentCoverage == true }
+        result.updated == (status == 'settled' ? 1 : 0)
+        writes.size() == (status == 'settled' ? 1 : 0)
+        if (status == 'settled') {
+            assert writes[0].keySet() == ['memo'] as Set
+            assert writes[0].memo.endsWith(AmazonFixture.URL)
+            assert diagnostics.list*.formattedMessage.any { it.contains('basis=payment') }
+            Map cached = json.readValue(new File(config.amazonJournalFile + '.payments-cache.json'),Map)
+            assert cached.records.values().any { it.payload.kind == 'payment' }
+            assert !cached.records.values().any { it.payload.kind == 'ledger' }
+        }
+
+        where:
+        status    | replay
+        'settled' | false
+        'settled' | true
+        'pending' | false
+    }
+
+    def 'delayed bank arrival uses cached evidence during both cooldowns in #mode mode with dry run #dry'() {
         given:
         def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
         def firstClock = java.time.Clock.fixed(start, java.time.ZoneOffset.UTC)
@@ -123,11 +177,12 @@ class AmazonEnrichment_IT extends Specification {
         assert first.getOrders().size() == 1
         def laterCooldown = new AmazonLoadCooldown(config, laterClock)
         laterCooldown.failed()
+        new AmazonLoadCooldown(config, laterClock, 'orders').failed()
         byte[] cooldownBytes = Files.readAllBytes(laterCooldown.path)
         def forbidden = Mock(PythonAmazonOrderFetcher)
         def restarted = new AmazonService(config, forbidden, new AmazonLoadCooldown(config, laterClock), laterClock)
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
-        List stateFiles = ['', '.orders-cache.json', '.payments-cache.json', '.load-cooldown'].collect {
+        List stateFiles = ['', '.orders-cache.json', '.payments-cache.json', '.load-cooldown', '.orders-load-cooldown'].collect {
             java.nio.file.Path.of(config.amazonJournalFile + it)
         }
         Map originalBytes = stateFiles.collectEntries { [(it):Files.readAllBytes(it)] }
@@ -162,7 +217,7 @@ class AmazonEnrichment_IT extends Specification {
         'item_categories' | true
     }
 
-    def 'cooldown replay preserves distinct refund categories without resolving equal-value ambiguity'() {
+    def 'both cooldowns preserve cached refund categories without resolving equal-value ambiguity'() {
         given:
         def clock = java.time.Clock.fixed(java.time.Instant.parse('2026-11-23T12:00:00Z'), java.time.ZoneOffset.UTC)
         def seed = java.time.Clock.offset(clock, java.time.Duration.ofDays(-3))
@@ -182,6 +237,7 @@ class AmazonEnrichment_IT extends Specification {
             true, [:], ['python','email'] as Set, true)
         def cooldown = new AmazonLoadCooldown(config, clock)
         cooldown.failed()
+        new AmazonLoadCooldown(config, clock, 'orders').failed()
         def forbidden = Mock(PythonAmazonOrderFetcher)
         remote.one = AmazonEnrichment.snapshot(AmazonFixture.transaction('one', 10000L))
         remote.two = AmazonEnrichment.snapshot(AmazonFixture.transaction('two', secondCents * 10L))
@@ -307,6 +363,67 @@ class AmazonEnrichment_IT extends Specification {
 
         where:
         control << ['mixed_age', 'expired_order', 'human_edit', 'account_mismatch']
+    }
+
+    def 'independent cached order and payment captures support delayed categorization for #sequence with #control'() {
+        given:
+        def start = java.time.Instant.parse('2026-11-20T12:00:00Z')
+        def at = { long days -> java.time.Clock.fixed(start.plusSeconds(days * 86400), java.time.ZoneOffset.UTC) }
+        config.amazonOrderFetcher = 'python'
+        config.amazonTransactionEvidenceEnabled = true
+        def order = orderBased()
+        def payment = AmazonFixture.event()
+        def sources = ['python'] as Set
+        if (sequence == 'payments_first') {
+            payment += [competition_only:true,competition_reason:'order_traversal_failed']
+            new AmazonRetrievalCache(config, at(0)).assemble([:], [payment], true, [:], sources, false)
+            new AmazonRetrievalCache(config, at(1)).assemble([python:[order]], [], false, [:], sources, false)
+        } else {
+            new AmazonRetrievalCache(config, at(0)).assemble([python:[order]], [], false, [:], sources, false)
+            new AmazonRetrievalCache(config, at(1)).assemble([:], [payment], true, [:], sources, false)
+        }
+        if (control == 'card_conflict' || control == 'pending') {
+            Map row = BridgeFixture.observation(order_ids:[order.orderId],date:order.orderDate,signed_cents:-6500L)
+            if (control == 'card_conflict') row.payment_identity = 'python:visa:9876'
+            else row.status = 'pending'
+            new AmazonRetrievalCache(config, at(2)).assemble([:], [], false, [:], sources, false, [], [row])
+        }
+        if (control == 'duplicates') new AmazonRetrievalCache(config, at(2)).assemble([:],
+            [AmazonFixture.event(),AmazonFixture.event()], true, [:], sources, false)
+        if (control == 'order_conflict') {
+            def changed = orderBased()
+            changed.financialEvidence.full_total_cents = 6400L
+            new AmazonRetrievalCache(config, at(2)).assemble([python:[changed]], [], false, [:], sources, false)
+        }
+        if (control == 'expired') config.amazonCacheRetentionDays = 7
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:'2026-11-27']
+        if (control == 'human_edit') remote.tx += [approved:true,category_id:'e',memo:'Keep my category']
+        def replay = new AmazonRetrievalCache(config, at(7)).assemble([:], [], false, [:], sources, false)
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')], replay, ynab, false)
+
+        then:
+        writes.size() == (control == 'none' ? 1 : 0)
+        if (control == 'none') {
+            assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+            assert remote.tx.subtransactions*.category_id == ['e','pets']
+            assert remote.tx.memo.endsWith(AmazonFixture.URL)
+            assert !replay.any { it.financialEvidence.payments_complete || it.cachePaymentCoverage }
+            assert result.preview.any { it.status == 'split' }
+        }
+        if (control == 'human_edit') assert remote.tx.memo == 'Keep my category'
+
+        where:
+        sequence         | control
+        'orders_first'   | 'none'
+        'payments_first' | 'none'
+        'orders_first'   | 'card_conflict'
+        'orders_first'   | 'pending'
+        'orders_first'   | 'duplicates'
+        'orders_first'   | 'order_conflict'
+        'orders_first'   | 'expired'
+        'orders_first'   | 'human_edit'
     }
 
     def 'cached replay recovers an uncertain write without applying it twice'() {
@@ -1291,8 +1408,9 @@ class AmazonEnrichment_IT extends Specification {
         order.paymentEvents = [currentEvent]
         String oldId = '114-1111111-2222222'
         Map oldEvent = AmazonFixture.event(sign * 6500L,'old') + [order_id:oldId,date:'2026-11-19',competition_only:true]
-        def historical = new PythonAmazonOrderFetcher(config).mapEnvelope(json.writeValueAsString([
-            schema_version:1,orders:[[order_number:oldId,payment_events:[oldEvent]]]
+        config.amazonTransactionEvidenceEnabled = true
+        def historical = new PythonAmazonOrderFetcher(config).mapEnvelope(BridgeFixture.json([
+            outcomes:[orders:'success',payments:'success'],orders:[[order_number:oldId,payment_events:[oldEvent]]]
         ])).first()
         remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction('tx',sign * 65000L))
 
@@ -1662,6 +1780,96 @@ Order #113-8849250-2919462
         provider | name     | url
         'jev'    | 'Jev'    | 'https://console.typesafe.ai/billing'
         'openai' | 'OpenAI' | 'https://platform.openai.com/settings/organization/billing/overview'
+    }
+
+    def 'observations alone cannot associate memos categories splits or refunds in #mode for #amount'() {
+        given:
+        config.amazonEnrichment = mode
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction('tx', amount))
+        Map before = new LinkedHashMap(remote.tx)
+        def row = BridgeFixture.observation(order_ids:[AmazonFixture.order().orderId], date:remote.tx.date,
+            signed_cents:amount.intdiv(10))
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],
+            [new AmazonOrder(paymentObservations:[row])], ynab, false)
+
+        then:
+        writes.empty
+        remote.tx == before
+        result.preview.any { it.reason == 'payment_observation_only' }
+        !result.preview.any { it.changes }
+
+        where:
+        mode | amount
+        'memo_only' | -65000L
+        'memo_only' | 3410L
+        'item_categories' | -65000L
+        'item_categories' | 3410L
+    }
+
+    def 'observations veto conflicts without breaking independently qualified #basis writes for #change'() {
+        given:
+        def order = basis == 'order' ? orderBased() : AmazonFixture.order()
+        if (basis == 'payment') order.paymentEvents = [AmazonFixture.event()]
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction())
+        Map row = BridgeFixture.observation(order_ids:[order.orderId],date:order.orderDate,signed_cents:-6500L)
+        if (change == 'card') row.payment_identity = 'python:visa:9876'
+        if (change == 'pending') row.status = 'pending'
+        if (change == 'unknown') row.status = 'unknown'
+        if (change == 'multiple') row.order_ids = [order.orderId,'999-1111111-2222222'].sort()
+        if (change == 'equal_competitor') row.order_ids = ['999-1111111-2222222']
+        if (change == 'duplicates') row += [multiplicity:2,ambiguous:true]
+        if (change == 'missing_amount') row.signed_cents = null
+        order.paymentObservations = [row]
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == (change == 'corroborates' ? 1 : 0)
+        if (change == 'corroborates') assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+        else assert result.preview.any { it.reason == 'conflicting_payment_observation' }
+
+        where:
+        [basis,change] << [['order','payment'],['corroborates','card','pending','unknown','multiple','equal_competitor','duplicates','missing_amount']].combinations()
+    }
+
+    def 'observation competition uses bank dates for #basis with #change'() {
+        given:
+        def order = basis == 'order' ? orderBased() : AmazonFixture.order()
+        order.orderDate = '2026-11-01'
+        if (basis == 'payment') order.paymentEvents = [AmazonFixture.event() + [date:'2026-11-01']]
+        if (basis == 'matching_dates') order.paymentEvents = [AmazonFixture.event() +
+            [date:'2026-10-20',matching_dates:['2026-11-01']]]
+        String bankDate = basis == 'order' ? '2026-11-06' : '2026-11-15'
+        remote.tx = AmazonEnrichment.snapshot(AmazonFixture.transaction()) + [date:bankDate]
+        accountIds << 'other-account'
+        config.amazonPaymentAccounts['python:visa:9876'] = 'other-account'
+        Map row = BridgeFixture.observation(order_ids:['999-1111111-2222222'], signed_cents:-6500L,
+            date:java.time.LocalDate.parse(bankDate).plusDays(offset).toString(), status:'pending')
+        if (change == 'different_account') row.payment_identity = 'python:visa:9876'
+        if (change == 'unmapped_account') row.payment_identity = 'python:visa:5555'
+        if (change == 'unknown_account') row.payment_identity = null
+        if (change == 'different_amount') row.signed_cents = -6400L
+        if (change == 'corroborates') row += [order_ids:[order.orderId],date:'2026-11-01',status:'settled']
+        order.paymentObservations = [row]
+
+        when:
+        def result = new AmazonEnrichment(config).process([transaction('tx')],[order],ynab,false)
+
+        then:
+        writes.size() == (veto ? 0 : 1)
+        result.preview.any { it.reason == 'conflicting_payment_observation' } == veto
+        if (!veto) assert remote.tx.subtransactions*.amount == [-21670L,-43330L]
+
+        where:
+        [basis, change, offset, veto] << ['order','payment','matching_dates'].collectMany { basis ->
+            [['pending',14,true],['pending',-14,true],['outside',15,false],['outside',-15,false],
+             ['different_account',14,false],['different_account',-14,false],
+             ['unmapped_account',14,true],['unknown_account',14,true],
+             ['different_amount',14,false],['corroborates',0,false]].collect { [basis] + it }
+        }
     }
 
     private static AmazonOrder orderBased() {

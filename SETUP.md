@@ -132,11 +132,14 @@ proxy settings, `PYTHONPATH` and remote-browser overrides are not inherited.
 
 The bridge refuses configured Python class/language/parser extensions before
 importing them, including browser/paid CAPTCHA forms. Remove such overrides from
-the upstream config to use the bridge; it does not silently load them. Both
-fetching and guarded login require the configured Amazon HTTPS origin for every
+the upstream config to use the bridge; it does not silently load them. Requests-based
+fetching and login require the configured Amazon HTTPS origin for every
 request and redirect, enforce TLS verification and 10/30-second connect/read
 timeouts, ignore proxy/CA environment settings and `.netrc`, and keep debug HTML
 capture off. Some Amazon challenges/cross-origin flows will therefore fail closed.
+The pinned authentication library automatically submits Amazon's "I am human"
+checkbox checkpoint when it encounters that checkpoint, including during scheduled
+fetches. It does not enable visual CAPTCHA solvers.
 Do not add unconstrained `amazon-orders[browser]` to this environment. Optional
 manual browser recovery has its own lock and restrictions below; use email/CSV
 when guarded login cannot complete.
@@ -161,7 +164,7 @@ workflow. Run manual login in a clean environment without unrelated secrets.
 it does **not** check the config, whether you are
 signed in or can retrieve orders.
 
-With `amazon-orders==6.0.0`, the defaults are:
+With `amazon-orders==6.0.4`, the defaults are:
 
 - Configuration: `~/.config/amazonorders/config.yml`.
 - Default-account, amazon.com session: `~/.config/amazonorders/cookies.json`.
@@ -232,9 +235,49 @@ configuration, Amazon site, account, and cookie location as the bridge**:
 ```
 
 If using a named account, select that same account in the upstream configuration
-or its supported environment settings for both commands. Complete any requested
-password/OTP prompts, then run the updater again (optionally dry-run first). If the session
-cannot be restored, choose email/CSV mode rather than repeatedly raising timeouts.
+or its supported environment settings for both commands. The command prints the
+effective cookie file path without its contents. It first checks existing cookies
+against order history, without following redirects. A recognized sign-in requirement
+starts a fresh sign-in in memory; an unavailable or unrecognized verification page
+stops without guessing that the cookies are expired.
+
+Success means **order-history access was verified**, not that payment access works.
+The message explicitly says payment access was not checked. Cookie presence, a greeting,
+and HTTP 200 alone do not qualify. Failed attempts leave the saved cookie file unchanged;
+successful attempts atomically save it with owner-only permissions. A detected concurrent
+cookie-file change stops the save. Continue using the deployment's shared updater locks
+around manual login; this file-change check is not a replacement for those locks.
+
+Add `--fresh-login` to either login command to bypass session reuse and submit a new
+sign-in flow, for example when order history works but another page requests a recent
+sign-in. This clears only in-memory cookies, does not delete the saved file or call
+Amazon logout, and is rejected without a login mode. It does not guarantee that
+Amazon will grant payment access. Complete any requested password/OTP prompts before
+retrying retrieval. If the session cannot be restored, choose email/CSV mode rather
+than repeatedly raising timeouts or resetting cooldowns.
+
+Manual login prints human-readable messages by default. Add `--debug` to either
+login command to include the bridge's bounded, safe JSON diagnostics on stderr.
+This flag is rejected outside manual login and never enables upstream debug logs,
+page snapshots, HAR files or traces. Scheduled retrieval diagnostics are unchanged.
+Normal login skips diagnostic-only browser page probes.
+
+Failures report a safe stage on stderr: configuration, existing-session
+verification, sign-in, browser startup/challenge, final verification, or saving.
+Exit 3 means recognized authentication/challenge requirements remain; exit 1 means
+the operation failed or verification was inconclusive. No exception text, response
+HTML, credentials, cookie values, or token-bearing URLs are included in these diagnostics.
+
+With `--debug`, browser login also emits bounded JSON progress records distinguishing navigation,
+challenge-content waiting, challenge-URL waiting, cookie transfer failures, and the
+return to requests. Records include elapsed time, request/error/block counts, the
+last HTTP status, and boolean page indicators. Page probes have a one-second timeout
+and are best-effort; a failed probe does not change the login result. No screenshots,
+page text, console messages, or network payloads are captured.
+Up to ten distinct cross-host or blocked destinations are recorded with scheme,
+hostname, port, resource type, navigation flag and whether the URL was allowed.
+Paths, query strings, fragments and URL credentials are omitted. A truncation flag
+indicates additional destinations; aggregate request counts remain available.
 
 For ACIC or JavaScript challenges that need browser execution, use a separate
 clean environment and the explicitly invoked `--browser-login` mode:
@@ -247,7 +290,7 @@ python3 -m venv .venv-amazon-browser
 ```
 
 Run this from an interactive terminal in a clean environment without unrelated
-secrets. It prompts for password/OTP just as `--login` does, then uses only the
+secrets. When fresh sign-in is needed, it prompts for password/OTP just as `--login` does, then uses only the
 fixed Playwright ACIC and JS handlers when needed. Do **not** restore
 `auth_forms_classes` in the config; arbitrary configured classes are rejected
 in every mode. It writes cookies to the same protected location for the regular
@@ -261,15 +304,40 @@ blocks the Chromium sandbox (for example, through Ubuntu AppArmor's
 user-namespace policy) must be configured by an administrator or replaced with
 a compatible environment; there is no `--no-sandbox` fallback.
 
-Browser HTTPS requests are restricted to the configured Amazon origin; HTTP
-redirects (even same-origin ones), WebSockets and service workers are blocked.
+Browser challenge requests may use other HTTPS hostnames on port 443. This allows
+external scripts and challenge resources; it does not restrict them to Amazon-owned
+domains. Before credentials are filled, cross-host resource requests may include
+POSTs needed by challenge token services; cross-host navigation remains blocked.
+After a JavaScript challenge, sign-in continues inside Chromium rather than
+refetching the password page through requests. The page and form action must use
+the configured Amazon HTTPS origin before credentials are filled; once filling
+begins, all cross-host traffic is blocked for that browser context. Initial and
+final URLs and requests-based credential submissions also remain origin-restricted.
+The browser result alone never authorizes saving cookies: a separate requests-based
+order-history check must succeed. With `--debug`, diagnostics emit browser start, sign-in start,
+and one summary per successful cycle, with destination details (including HTTP
+method, never request bodies) only in the summary or a failure. A failure still
+identifies its exact stage. Redirect diagnostics include allowed/blocked counts
+and a fixed stop reason, never the redirect URL or credentials.
+HTTP URLs, nonstandard ports and URL credentials are refused. HTTP redirects
+are allowed only when both source and destination use the configured Amazon
+HTTPS origin. Chromium's request interception checks every hop, with a maximum
+of ten redirects and one shared browser-timeout budget per chain. Standard
+301/302/303/307/308 method and body semantics are retained. Cross-origin redirects,
+missing destinations, unsupported redirect statuses, WebSockets and service
+workers are blocked.
 Chromium's direct traffic has a dead-end proxy, non-proxied WebRTC UDP is disabled,
 and the Playwright driver and browser receive only runtime/location environment
 variables. TLS bypasses, driver/browser executable overrides, proxy variables and
-account secrets are not inherited by them. Challenges needing external origins,
-HTTP redirects or visual puzzles still fail closed; use email/CSV if necessary.
+account secrets are not inherited by them. Challenges needing cross-origin
+redirects or visual puzzles still fail closed; use email/CSV if necessary.
 No live re-authentication is performed by the tests, and successful recovery is
 not guaranteed for every Amazon challenge.
+
+The bridge tests include an offline Chromium redirect fixture when the reviewed
+browser requirements and Chromium are installed. It substitutes all HTTP responses
+with local fixtures while exercising the real sandboxed browser; it never signs
+in to Amazon. Run it with `.venv-amazon-browser/bin/python -m unittest discover -s scripts -p test_amazon_orders_bridge.py`.
 
 ### 3. Build and Run
 

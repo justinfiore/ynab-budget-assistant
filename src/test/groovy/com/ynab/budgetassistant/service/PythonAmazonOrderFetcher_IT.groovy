@@ -18,10 +18,12 @@ else:
     orders = [{"order_number":"fixture","order_placed_date":"2026-08-01","grand_total":2.50,"items":[{"title":"item","price":2.50}]}]
     if '--account-only' not in sys.argv:
         orders.append({"order_number":"partner","order_placed_date":"2026-08-02","grand_total":7.25})
-    print(json.dumps({"schema_version":1,"orders":orders}))
+    envelope = json.loads(sys.argv[sys.argv.index('--config-path') + 1])
+    envelope['orders'] = orders
+    print(json.dumps(envelope))
 '''
         def config = new Configuration(amazonPythonExecutable: 'python3', amazonPythonBridgeScript: bridge.absolutePath,
-            amazonPythonConfigPath: tempDir.absolutePath, amazonPythonTimeoutSeconds: 5, amazonPythonMaxOutputBytes: 1024)
+            amazonPythonConfigPath: BridgeFixture.json(), amazonPythonTimeoutSeconds: 5, amazonPythonMaxOutputBytes: 4096)
 
         expect:
         new PythonAmazonOrderFetcher(config).fetchOrders()*.orderId == ['fixture', 'partner']

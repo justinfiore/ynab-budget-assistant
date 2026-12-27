@@ -2,13 +2,7 @@ package com.ynab.budgetassistant.service
 
 import com.fasterxml.jackson.annotation.JsonProperty
 
-/** Schema-v1 payload owned by the repository Python bridge. */
-class PythonBridgeEnvelope {
-    @JsonProperty('schema_version')
-    Integer schemaVersion
-    List<PythonBridgeOrder> orders
-}
-
+/** Order records within the coordinated v3 bridge envelope. */
 class PythonBridgeOrder {
     @JsonProperty('order_number')
     String orderNumber

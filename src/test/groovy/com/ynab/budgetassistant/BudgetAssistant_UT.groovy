@@ -36,7 +36,7 @@ class BudgetAssistant_UT extends Specification {
         def runner = Mock(com.ynab.budgetassistant.service.ProcessRunner)
         def amazon = new AmazonService(config, new com.ynab.budgetassistant.service.PythonAmazonOrderFetcher(config, runner),
             new com.ynab.budgetassistant.service.AmazonLoadCooldown(config, resumedClock))
-        String payload = new ObjectMapper().writeValueAsString([schema_version:2, outcomes:[orders:'success',payments:'success'], cancellations:[], orders: size ?
+        String payload = com.ynab.budgetassistant.service.BridgeFixture.json([outcomes:[orders:'success',payments:active ? 'not_requested' : 'success'], cancellations:[], orders: size ?
             [[order_number:'fixture',order_placed_date:'2026-12-01',grand_total:10,items:[],financial_evidence:[:],payment_events:[]]] : []])
         def walmartOrders = [new com.ynab.budgetassistant.model.WalmartOrder(orderId:'fixture')]
         GroovyMock(com.ynab.budgetassistant.service.SheetzSource, global:true)
@@ -56,9 +56,9 @@ class BudgetAssistant_UT extends Specification {
         method.invoke(null, mockYnabService, amazon, mockWalmartService, mockMatcher, mockProcessor, config)
 
         then:
-        (active ? 0 : 1) * runner.run(_, _, _) >> new com.ynab.budgetassistant.service.ProcessResult(
-            code == 4 ? com.ynab.budgetassistant.service.ProcessResult.Status.NON_ZERO_EXIT :
-                com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, code, payload, '')
+        1 * runner.run({ it.contains('--transaction-evidence') == !active && !it.contains('--skip-orders') }, _, _) >> new com.ynab.budgetassistant.service.ProcessResult(
+            !active && code == 4 ? com.ynab.budgetassistant.service.ProcessResult.Status.NON_ZERO_EXIT :
+                com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, active ? 0 : code, payload, '')
         1 * mockWalmartService.getOrders() >> walmartOrders
         1 * mockMatcher.findWalmartMatches(_, walmartOrders, _) >> []
         1 * mockProcessor.processWalmartMatches(_, mockYnabService, dry)
@@ -83,11 +83,11 @@ class BudgetAssistant_UT extends Specification {
 
         where:
         active | code | size | blocked | dry
-        true   | 4    | 0    | false   | false
+        true   | 4    | 1    | false   | false
         false  | 4    | 0    | false   | false
         false  | 0    | 1    | false   | false
         false  | 0    | 0    | false   | false
-        true   | 4    | 0    | false   | true
+        true   | 4    | 1    | false   | true
         false  | 4    | 0    | false   | true
         false  | 0    | 1    | false   | true
         false  | 0    | 0    | false   | true
@@ -275,7 +275,7 @@ class BudgetAssistant_UT extends Specification {
         def runner = Stub(com.ynab.budgetassistant.service.ProcessRunner) {
             run(_, _, _) >>> [bridgeResult(3), bridgeResult(3), new com.ynab.budgetassistant.service.ProcessResult(
                 com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0,
-                '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[{"order_number":"recovered","order_placed_date":"2026-11-20","grand_total":10,"items":[{"title":"Recovered product","quantity":1}],"financial_evidence":{},"payment_events":[]}]}', '')]
+                com.ynab.budgetassistant.service.BridgeFixture.json(orders:[[order_number:'recovered',order_placed_date:'2026-11-20',grand_total:10,items:[[title:'Recovered product',quantity:1]],financial_evidence:[:],payment_events:[]]]), '')]
         }
         def amazon = new AmazonService(config, new com.ynab.budgetassistant.service.PythonAmazonOrderFetcher(config, runner))
         def processor = new TransactionProcessor(config)
@@ -354,7 +354,7 @@ class BudgetAssistant_UT extends Specification {
         result || dryRun
         bridgeResult(1) || false
         new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.TIMED_OUT, 3, '', '') || false
-        new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0, '{"schema_version":2,"outcomes":{"orders":"success","payments":"not_requested"},"cancellations":[],"orders":[]}', '') || false
+        new com.ynab.budgetassistant.service.ProcessResult(com.ynab.budgetassistant.service.ProcessResult.Status.SUCCESS, 0, com.ynab.budgetassistant.service.BridgeFixture.json(), '') || false
         bridgeResult(3) || true
     }
 
